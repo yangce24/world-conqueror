@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>World Conqueror - Benchmark (turns)</title>
+</head>
+<body>
+  <h3>Benchmark (整回合)</h3>
+  <div id="bench-output">准备就绪，打开控制台查看详细信息。</div>
+  <canvas id="game-canvas" style="display:none"></canvas>
+  <button id="start-bench">开始基准</button>
+
+  <!-- 必要的 DOM 节点（Game 构造器可能访问） -->
+  <div id="spectator-controls" style="display:none"></div>
+  <button id="end-turn-btn" style="display:none"></button>
+  <button id="pause-btn" style="display:none"></button>
+  <select id="speed-select" style="display:none"></select>
+  <div id="mode-label" style="display:none"></div>
+  <button id="restart-btn" style="display:none"></button>
+
+  <!-- 游戏脚本（按依赖顺序） -->
+  <script src="js/config.js"></script>
+  <script src="js/utils.js"></script>
+  <script src="js/unit.js"></script>
+  <script src="js/combat.js"></script>
+  <script src="js/map.js"></script>
+  <script src="js/player.js"></script>
+  <script src="js/ai.js"></script>
+  <script src="js/ai-advanced.js"></script>
+  <script src="js/game.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/bench.js"></script>
+</body>
+</html>

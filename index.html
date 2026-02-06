@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>世界征服者 - 战场指挥</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;700;900&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles/main.css">
+</head>
+<body>
+    <div id="game-container">
+        <!-- 顶部指挥条 -->
+        <div id="command-bar">
+            <div class="command-section left">
+                <div class="player-badge">
+                    <div class="badge-icon"></div>
+                </div>
+                <div class="player-info">
+                    <div class="player-name" id="current-player">玩家1</div>
+                    <div class="turn-info" id="current-turn">回合 1</div>
+                </div>
+            </div>
+            
+            <div class="command-section center">
+                <div class="resource-display">
+                    <div class="resource-item gold">
+                        <span class="resource-icon">💰</span>
+                        <span class="resource-value" id="gold-value">1000</span>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="command-section right">
+                <!-- 玩家模式：结束回合按钮 -->
+                <button id="end-turn-btn" class="end-turn-btn" style="display: none;">
+                    <span class="btn-icon">⏭️</span>
+                    <span class="btn-text">结束回合</span>
+                </button>
+                
+                <!-- 观战模式控制 -->
+                <div class="spectator-controls" id="spectator-controls">
+                    <button id="pause-btn" class="control-btn" title="暂停/继续 (空格键)">
+                        <span id="pause-icon">⏸️</span>
+                    </button>
+                    <select id="speed-select" class="control-select" title="速度控制">
+                        <option value="very-slow" selected>极慢</option>
+                        <option value="slow">慢速</option>
+                        <option value="normal">正常</option>
+                        <option value="fast">快速</option>
+                        <option value="instant">极速</option>
+                    </select>
+                </div>
+                <div id="mode-label" style="font-size: 10px; color: #9ca3af; margin-top: 4px; text-align: center;">
+                    观战模式 · 双AI对战
+                </div>
+            </div>
+        </div>
+
+        <!-- 游戏画布 -->
+        <canvas id="game-canvas"></canvas>
+        
+        <!-- 玩家选择弹窗 -->
+        <div id="player-select-modal" class="player-select-modal">
+            <div class="player-select-content">
+                <div class="select-header">
+                    <div class="select-icon">⚔️</div>
+                    <h2 class="select-title">战场设置</h2>
+                    <p class="select-subtitle">选择双方控制者</p>
+                </div>
+                
+                <div class="select-body">
+                    <!-- 红色方选择 -->
+                    <div class="player-select-group red">
+                        <div class="group-header">
+                            <span class="color-badge red"></span>
+                            <span class="group-title">红色方（先手）</span>
+                        </div>
+                        <div class="select-options" id="red-options">
+                            <label class="select-option">
+                                <input type="radio" name="red-player" value="player" />
+                                <span class="option-box">
+                                    <span class="option-icon">👤</span>
+                                    <span class="option-text">玩家</span>
+                                </span>
+                            </label>
+                            <label class="select-option">
+                                <input type="radio" name="red-player" value="ai" />
+                                <span class="option-box">
+                                    <span class="option-icon">🤖</span>
+                                    <span class="option-text">AI</span>
+                                </span>
+                            </label>
+                            <label class="select-option">
+                                <input type="radio" name="red-player" value="advanced-ai" checked />
+                                <span class="option-box">
+                                    <span class="option-icon">🧠</span>
+                                    <span class="option-text">强力AI</span>
+                                </span>
+                            </label>
+                        </div>
+                    </div>
+                    
+                    <div class="vs-divider">VS</div>
+                    
+                    <!-- 蓝色方选择 -->
+                    <div class="player-select-group blue">
+                        <div class="group-header">
+                            <span class="color-badge blue"></span>
+                            <span class="group-title">蓝色方（后手）</span>
+                        </div>
+                        <div class="select-options" id="blue-options">
+                            <label class="select-option">
+                                <input type="radio" name="blue-player" value="player" />
+                                <span class="option-box">
+                                    <span class="option-icon">👤</span>
+                                    <span class="option-text">玩家</span>
+                                </span>
+                            </label>
+                            <label class="select-option">
+                                <input type="radio" name="blue-player" value="ai" />
+                                <span class="option-box">
+                                    <span class="option-icon">🤖</span>
+                                    <span class="option-text">AI</span>
+                                </span>
+                            </label>
+                            <label class="select-option">
+                                <input type="radio" name="blue-player" value="advanced-ai" checked />
+                                <span class="option-box">
+                                    <span class="option-icon">🧠</span>
+                                    <span class="option-text">强力AI</span>
+                                </span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="select-footer">
+                    <button id="start-game-btn" class="start-game-btn">开始游戏</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 胜利弹窗 -->
+        <div id="victory-modal" class="victory-modal" style="display: none;">
+            <div class="victory-content">
+                <div class="victory-icon">🏆</div>
+                <h2 class="victory-title" id="victory-title">胜利！</h2>
+                <p class="victory-message" id="victory-message"></p>
+                <button id="restart-btn" class="victory-btn">开始下一局</button>
+            </div>
+        </div>
+        
+        <!-- 通用消息弹窗 -->
+        <div id="message-modal" class="message-modal" style="display: none;">
+            <div class="message-content">
+                <div class="message-icon" id="message-icon"></div>
+                <div class="message-text" id="message-text"></div>
+            </div>
+        </div>
+        
+        <!-- 战斗预测弹窗 -->
+        <div id="battle-prediction-modal" class="battle-modal" style="display: none;">
+            <div class="battle-content">
+                <div class="battle-header">
+                    <div class="battle-title">⚔️ 战斗预测</div>
+                </div>
+                <div class="battle-body">
+                    <div class="battle-section attacker">
+                        <div class="section-title">我方单位</div>
+                        <div class="stat-row">
+                            <span class="stat-label">造成伤害:</span>
+                            <span class="stat-value damage" id="pred-damage"></span>
+                        </div>
+                        <div class="stat-row">
+                            <span class="stat-label">战后生命:</span>
+                            <span class="stat-value" id="pred-attacker-hp"></span>
+                        </div>
+                        <div class="hp-bar">
+                            <div class="hp-fill attacker-hp" id="pred-attacker-bar"></div>
+                        </div>
+                    </div>
+                    
+                    <div class="battle-vs">VS</div>
+                    
+                    <div class="battle-section defender">
+                        <div class="section-title">敌方单位</div>
+                        <div class="stat-row">
+                            <span class="stat-label">反击伤害:</span>
+                            <span class="stat-value counter" id="pred-counter"></span>
+                        </div>
+                        <div class="stat-row">
+                            <span class="stat-label">战后生命:</span>
+                            <span class="stat-value" id="pred-target-hp"></span>
+                        </div>
+                        <div class="hp-bar">
+                            <div class="hp-fill defender-hp" id="pred-target-bar"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="battle-warning" id="battle-warning"></div>
+                <div class="battle-actions">
+                    <button class="battle-btn cancel" id="battle-cancel">取消</button>
+                    <button class="battle-btn confirm" id="battle-confirm">确认攻击</button>
+                </div>
+            </div>
+        </div>
+        
+        <!-- hover提示框 -->
+        <div id="hex-tooltip" class="hex-tooltip">
+            <div class="tooltip-content"></div>
+        </div>
+
+        <!-- 右侧战术面板 -->
+        <div id="tactical-panel">
+            <button id="panel-toggle" class="panel-toggle">◀</button>
+            
+            <div class="panel-content">
+                <!-- 经济总览卡 -->
+                <div class="info-card economy-card">
+                    <div class="card-header">
+                        <span class="card-icon">📊</span>
+                        <h3>经济总览</h3>
+                    </div>
+                    <div class="card-body" id="economy-details">
+                        <div class="economy-row player1">
+                            <span class="economy-label">🔴 玩家1</span>
+                            <span class="economy-value" id="p1-income">+0</span>
+                        </div>
+                        <div class="economy-row player2">
+                            <span class="economy-label">🔵 玩家2</span>
+                            <span class="economy-value" id="p2-income">+0</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 地块信息卡 -->
+                <div class="info-card terrain-card">
+                    <div class="card-header">
+                        <span class="card-icon">🗺️</span>
+                        <h3>地块信息</h3>
+                    </div>
+                    <div class="card-body" id="tile-details">
+                        <p class="empty-state">点击地图查看详情</p>
+                    </div>
+                </div>
+
+                <!-- 单位信息卡 -->
+                <div class="info-card unit-card">
+                    <div class="card-header">
+                        <span class="card-icon">⚔️</span>
+                        <h3>单位信息</h3>
+                    </div>
+                    <div class="card-body" id="unit-details">
+                        <p class="empty-state">未选择单位</p>
+                    </div>
+                </div>
+
+                <!-- 战术操作区 -->
+                <div class="info-card actions-card">
+                    <div class="card-header">
+                        <span class="card-icon">⚡</span>
+                        <h3>战术行动</h3>
+                    </div>
+                    <div class="card-body actions-body">
+                        <button id="recruit-btn" class="action-btn recruit">
+                            <span class="btn-icon">🎖️</span>
+                            <span class="btn-text">招募单位</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 游戏脚本 -->
+    <script src="js/config.js"></script>
+    <script src="js/utils.js"></script>
+    <script src="js/map.js"></script>
+    <script src="js/unit.js"></script>
+    <script src="js/player.js"></script>
+    <script src="js/combat.js"></script>
+    <script src="js/ai.js"></script>
+    <script src="js/ai-advanced.js"></script>
+    <script src="js/ui.js"></script>
+    <script src="js/visual-effects.js"></script>
+    <script src="js/game.js"></script>
+    <script src="js/main.js"></script>
+</body>
+</html>
