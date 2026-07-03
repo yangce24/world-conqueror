@@ -21,25 +21,31 @@ const AI_MOVE_COMBAT_CONFIG = {
     },
 
     FRAGILE_THREAT_WEIGHT: {
-        ARTILLERY: 25,
-        BOMBER: 12
+        ARTILLERY: 15,    // 从 25 降低，减少后退倾向
+        BOMBER: 6,        // 从 12 降低
+        LIGHT_ARTILLERY: 15
     },
 
     FRAGILE_COVER_BONUS: 70,
 
     // 远程单位专用调参：威胁封顶、火力支援奖励、靠前加成
     FRAGILE_MAX_THREAT: {
-        ARTILLERY: 60,
-        BOMBER: 80
+        ARTILLERY: 80,    // 从 60 提高
+        BOMBER: 100,      // 从 80 提高
+        LIGHT_ARTILLERY: 80
     },
 
     FRAGILE_FIRE_SUPPORT_BONUS: {
-        ARTILLERY: 60,
-        BOMBER: 120
+        ARTILLERY: 80,    // 从 60 提高
+        BOMBER: 150,      // 从 120 提高
+        LIGHT_ARTILLERY: 80
     },
 
     // 每向前一格的靠前加成（会乘以 (6 - distToEnemyBase)）
-    FRAGILE_PROXIMITY_BONUS: 25,
+    FRAGILE_PROXIMITY_BONUS: 35,    // 从 25 提高，强化向前推进意愿
+
+    // 后退惩罚：任何比当前位置更远离敌基的格子受到此惩罚
+    ANTI_RETREAT_PENALTY: -300,
 
     RETREAT: {
         REACH_SAFE_CITY: 900,
@@ -52,13 +58,14 @@ const AI_MOVE_COMBAT_CONFIG = {
 
     STUCK: {
         HISTORY: 8,
-        THRESHOLD: 2
+        THRESHOLD: 2,
+        HYSTERESIS: 1  // 进退滞回：退缩后至少隔1回合才能再次推进
     },
 
     COMBAT: {
         KILL_BONUS_MULTIPLIER: 0.35,
         RANGED_ATTACK_BONUS: 70,
-        VALUE_EXCHANGE_WEIGHT: 2.5,
+        VALUE_EXCHANGE_WEIGHT: 1.8,
         SPLASH_WEIGHT: 1.1,
         ABORT_ATTACK_THRESHOLD: -60
     }
@@ -66,8 +73,10 @@ const AI_MOVE_COMBAT_CONFIG = {
 
 // 远程单位在战斗预测中额外获得的远程输出奖励（鼓励安全远程消耗）
 AI_MOVE_COMBAT_CONFIG.COMBAT.FRAGILE_RANGED_BONUS = {
-    ARTILLERY: 20,
-    BOMBER: 80
+    ARTILLERY: 60,
+    LIGHT_ARTILLERY: 40,
+    HOWITZER: 80,
+    BOMBER: 40
 };
 // 招募权重参数（用于把钱优先投向前线/受威胁的城市）
 const RECRUITMENT_WEIGHT = {
@@ -81,19 +90,35 @@ const RECRUITMENT_WEIGHT = {
     MAX_THREAT_BONUS: 1.5,
     CAPTURE_BONUS: 2.0,
     BASE_BONUS: 0.3,
-    MIN_WEIGHT: 0.3,
-    FRONTLINE_THRESHOLD: 1.2,
+    MIN_WEIGHT: 0.05,    // 降低最低权重，让更多城市（包括劣势方）都能招募
+    FRONTLINE_THRESHOLD: 0.8,  // 从 1.2 降低，重坦可在更多城市招募
     EMERGENCY_THRESHOLD: 1.8
 };
 // 城市周边各兵种威胁权重（>=1 表示比默认更危险）
 AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS = {
     INFANTRY: 2.0,
+    COMMANDO: 2.0,
     TANK: 1.2,
     HEAVY_TANK: 1.6,
     ARTILLERY: 1.5,
+    HOWITZER: 1.8,
     BOMBER: 1.3,
-    FIGHTER: 1.1
+    FIGHTER: 1.1,
+    LIGHT_ARTILLERY: 1.3,
+    SUPPLY_TRUCK: 1.0,
+    DESTROYER: 1.4,
+    CRUISER: 1.5,
+    BATTLESHIP: 2.0,
+    CARRIER: 1.6
 };
+
+// 普通城镇早期经济加成（随回合衰减）—— 独立函数，供所有子类调用
+function getNormalCityEarlyGameBoostFn(turn) {
+    const t = turn || 1;
+    if (t <= 8) return 120;
+    if (t <= 16) return Math.max(60, Math.round(120 - (t - 8) * 7.5));
+    return 60;
+}
 
 class GameStateSnapshot {
     constructor(game) {
@@ -125,7 +150,27 @@ class GameStateSnapshot {
             owner: unit.owner,
             currentHealth: unit.currentHealth,
             movementLeft: unit.movementLeft,
-            stats: { ...unit.stats }
+            stats: { ...unit.stats },
+            // 天气修正（AI combat prediction 需要这些）
+            _weatherAtkMod: unit._weatherAtkMod || 0,
+            _weatherDefMod: unit._weatherDefMod || 0,
+            _weatherMoveMod: unit._weatherMoveMod || 0,
+            _weatherRangeCap: unit._weatherRangeCap || 0,
+            // 补给修正
+            _supplyAtkMod: unit._supplyAtkMod || 0,
+            _supplyDefMod: unit._supplyDefMod || 0,
+            // 士气修正
+            moraleAtkMod: unit.moraleAtkMod || 0,
+            moraleDefMod: unit.moraleDefMod || 0,
+            // 天赋修正
+            _talentAtkBonus: unit._talentAtkBonus || 0,
+            _talentDefBonus: unit._talentDefBonus || 0,
+            _talentMoveBonus: unit._talentMoveBonus || 0,
+            _talentAviationGroundDr: unit._talentAviationGroundDr || 0,
+            _talentSplashRate: unit._talentSplashRate,
+            _talentForestBonus: unit._talentForestBonus || 0,
+            _talentIgnoreTerrain: unit._talentIgnoreTerrain || false,
+            _talentRangeBonus: unit._talentRangeBonus || 0
         };
     }
     
@@ -266,6 +311,8 @@ class GameStateSnapshot {
         );
         if (toTile) {
             if (!toTile.units) toTile.units = [];
+            // 栈上限：最多3单位/格，防止模拟生成现实中不可行的堆叠计划
+            if (toTile.units.length >= 3) return;
             toTile.units.push(simUnit);
         }
     }
@@ -288,7 +335,7 @@ class GameStateSnapshot {
         attacker.currentHealth = Math.max(0, attacker.currentHealth - (combatResult?.counterDamage || 0));
         
         // 扣除移动力
-        const attackCost = ['ARTILLERY', 'BOMBER'].includes(unit.type) ? 2 : 1;
+        const attackCost = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'HOWITZER', 'BATTLESHIP'].includes(unit.type) ? 2 : 1;
         attacker.movementLeft = Math.max(0, attacker.movementLeft - attackCost);
         attacker.hasActed = true;
         
@@ -406,7 +453,7 @@ class StrategicLayer {
         const expansionValue = this.evaluateExpansionOpportunity(influenceMap);
         
         // 3. 评估进攻机会
-        const attackValue = this.evaluateAttackOpportunity(influenceMap);
+        let attackValue = this.evaluateAttackOpportunity(influenceMap);
         
         // 4. 计算军力对比
         const forceRatio = this.calculateForceRatio(player, enemy);
@@ -453,9 +500,55 @@ class StrategicLayer {
         }
         
         // 优先级判断 - 只有中后期才考虑防御模式
-        if (baseThreat > 70 && gamePhase !== 'early') {
+        // 【绝地反击】仅当基地已失守或仅剩≤2城且大劣时才放弃防守孤注一掷
+        // 否则优先防御，不应"换家"
+        const myCityCount = this.game.map.tiles.filter(t => t.owner === this.playerId).length;
+        const baseLost = !this.game.map.tiles.some(t => t.isBase && t.baseOwner === this.playerId && t.owner === this.playerId);
+        if ((baseLost || myCityCount <= 2) && economyInfo.incomeRatio < 0.5 && forceRatio < 0.6 && gamePhase === 'late') {
+            this.currentMode = this.modes.ATTACK_CITY;
+            return this.createStrategicPlan('ATTACK_CITY', { attackValue, forceRatio, baseThreat, expansionValue, economyInfo, gamePhase, aggressive: true }, target, '绝地反击模式：退无可退，全力一搏！');
+        }
+
+        // === 防御判断：拆分为"全面龟缩"和"定点守城"两个层级 ===
+        const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+        const baseBeingCaptured = myBase && myBase.capturingPlayer === 1 - this.playerId;
+        const baseUnderSiege = myBase && myBase.units && myBase.units.some(u => u.owner !== this.playerId && u.type === 'INFANTRY');
+
+        // 是否有非基地的己方城市正在被占领
+        const anyCityBeingCaptured = this.game.map.tiles.some(t =>
+            t.isCity && !t.isBase && t.owner === this.playerId &&
+            t.capturingPlayer !== undefined && t.capturingPlayer !== null &&
+            t.capturingPlayer !== this.playerId
+        );
+
+        // 城市数量显著劣势
+        const enemyCityCount = this.game.map.tiles.filter(t => t.isCity && !t.isBase && t.owner === 1 - this.playerId).length;
+        const myCityTotal = this.game.map.tiles.filter(t => t.isCity && t.owner === this.playerId).length;
+        const cityCountDisadvantage = (enemyCityCount > myCityTotal * 1.5 && myCityTotal <= 4);
+
+        // 全面 DEFEND（仅基地级危机）：禁止一切进攻/推进/扩张，全军回防基地
+        const baseEmergency = baseUnderSiege || (baseBeingCaptured && baseThreat > 20) || baseThreat > 70;
+
+        // 城市级防守（非基地城被占/城市劣势）：生成高优先守城任务，但不锁死进攻
+        const cityDefenseNeeded = anyCityBeingCaptured || cityCountDisadvantage ||
+            (baseThreat > 50 && !baseEmergency); // 中等威胁，定向防守不龟缩
+
+        // 全面龟缩模式：仅限基地级危机 + 军力不碾压
+        if (baseEmergency && forceRatio < 1.8) {
             this.currentMode = this.modes.DEFEND;
-            return this.createStrategicPlan('DEFEND', { baseThreat, expansionValue, attackValue, forceRatio, economyInfo, gamePhase }, target, '基地受到严重威胁');
+            const reason = baseUnderSiege ? '基地被敌军步兵侵入！紧急防御'
+                : baseBeingCaptured ? '基地正在被占领！紧急回防'
+                : '基地受到严重威胁(>70)，全军回防';
+            return this.createStrategicPlan('DEFEND', { baseThreat, expansionValue, attackValue, forceRatio, economyInfo, gamePhase }, target, reason);
+        }
+
+        // 城市级防守：不进入 DEFEND 模式（进攻/扩张/推进继续），
+        // generateEmergencyDefenseTasks 和 generateCityDefenseTasks 会生成高优先守城任务，
+        // 通过优先级竞争自然调配部分兵力守城，其余部队照常作战
+        if (cityDefenseNeeded && forceRatio < 2.0) {
+            // 不设置 this.currentMode = DEFEND，让后续正常流程决定主模式
+            // 但通过 attackValue *= 0.7 略微降低进攻权重，优先解决城内敌军
+            attackValue *= 0.7;
         }
         
         // ========== 中期：平衡扩张和进攻 ==========
@@ -470,27 +563,46 @@ class StrategicLayer {
             }
         }
         
-        // 【新增】经济优势时更主动进攻
+        // 【新增】经济优势时更主动进攻 — 但有城先夺城
         if (economyInfo.incomeRatio > 1.3 || economyInfo.myMoney > 800) {
-            // 经济优势明显，应该更积极招募和进攻
-            
-                this.currentMode = this.modes.ATTACK_CITY;
-                return this.createStrategicPlan('ATTACK_CITY', { 
-                    attackValue, forceRatio, baseThreat, expansionValue, 
+            const enemyCitiesRemain = this.game.map.tiles.filter(t => 
+                t.isCity && !t.isBase && t.owner === 1 - this.playerId
+            ).length;
+            // 敌方还有3+城市时，不应直接攻基地，改为施压夺城
+            if (enemyCitiesRemain >= 3 && forceRatio < 2.5) {
+                this.currentMode = this.modes.PRESSURE;
+                return this.createStrategicPlan('PRESSURE', { 
+                    forceRatio, baseThreat, expansionValue, attackValue,
                     aggressive: true, economyAdvantage: true, economyInfo, gamePhase 
-                }, target, `经济优势(收入${economyInfo.incomeRatio.toFixed(1)}x, 金钱${economyInfo.myMoney})，积极进攻！`);
-            
+                }, target, `经济优势但敌方还有${enemyCitiesRemain}城，先施压夺城`);
+            }
+            this.currentMode = this.modes.ATTACK_CITY;
+            return this.createStrategicPlan('ATTACK_CITY', { 
+                attackValue, forceRatio, baseThreat, expansionValue, 
+                aggressive: true, economyAdvantage: true, economyInfo, gamePhase 
+            }, target, `经济优势(收入${economyInfo.incomeRatio.toFixed(1)}x, 金钱${economyInfo.myMoney})，积极进攻！`);
         }
         
-        // 【优势进攻】军力优势时更主动进攻
+        // 【优势进攻】军力优势时更主动进攻 — 有城先夺城
         if (forceRatio > 1.2) {
-            // 明显优势时（1.5倍以上），全力进攻
+            const enemyCitiesRemain = this.game.map.tiles.filter(t => 
+                t.isCity && !t.isBase && t.owner === 1 - this.playerId
+            ).length;
+            // 明显优势时（1.5倍以上），全力进攻——但先确保城市扫清
             if (forceRatio > 1.5) {
+                if (enemyCitiesRemain >= 3) {
+                    this.currentMode = this.modes.PRESSURE;
+                    return this.createStrategicPlan('PRESSURE', { attackValue, forceRatio, baseThreat, expansionValue, aggressive: true, economyInfo, gamePhase }, target, `军力大优势(${forceRatio.toFixed(1)}x)但敌有${enemyCitiesRemain}城，先夺城`);
+                }
                 this.currentMode = this.modes.ATTACK_CITY;
                 return this.createStrategicPlan('ATTACK_CITY', { attackValue, forceRatio, baseThreat, expansionValue, aggressive: true, economyInfo, gamePhase }, target, `军力大优势(${forceRatio.toFixed(1)}x)，全力进攻！`);
             }
             // 中等优势时（1.2-1.5倍），优先进攻
             if (attackValue > 40 || forceRatio > 1.3) {
+                if (enemyCitiesRemain >= 2) {
+                    this.currentMode = this.modes.PRESSURE;
+                    return this.createStrategicPlan('PRESSURE', { attackValue, forceRatio, baseThreat, expansionValue, economyInfo, gamePhase }, target, `军力优势(${forceRatio.toFixed(1)}x)但敌有${enemyCitiesRemain}城，先夺城`);
+                }
                 this.currentMode = this.modes.ATTACK_CITY;
                 return this.createStrategicPlan('ATTACK_CITY', { attackValue, forceRatio, baseThreat, expansionValue, economyInfo, gamePhase }, target, `军力优势(${forceRatio.toFixed(1)}x)，积极进攻`);
             }
@@ -513,6 +625,10 @@ class StrategicLayer {
     
     // 【新增】评估游戏阶段
     evaluateGamePhase() {
+        // 战役模式：双方领土已分配，直接进入中期作战状态
+        if (this.game.scenarioConfig) {
+            return 'mid';
+        }
         const turnNumber = this.game.turnNumber || 1;
         const neutralCities = this.game.map.tiles.filter(t => t.isCity && t.owner === null).length;
         const totalCities = this.game.map.tiles.filter(t => t.isCity).length;
@@ -530,47 +646,60 @@ class StrategicLayer {
         // 中期
         return 'mid';
     }
-        // 找到战略目标
+    
+    // 找到战略目标
     findStrategicTarget(baseThreat, expansionValue, attackValue, influenceMap = null) {
-        // 优先找中立城市
+        // 获取城市战略价值辅助函数
+        const getCityStrategicVal = (city) => {
+            if (city.isBase) return 250;
+            let val = 100;
+            if (city.cityType === 'metropolis') val += 180;
+            else if (city.cityType === 'missile') val += 160;
+            else if (city.cityType === 'supply') val += 160;
+            else if (city.cityType === 'industrial') val += 60;
+            else if (city.cityType === 'airport') val += 60;
+            else if (city.cityType === 'normal' || !city.cityType) val += getNormalCityEarlyGameBoostFn(this.game.turn); // 普通城镇早期经济价值高
+            return val;
+        };
+
+        // 优先找中立城市（战略中心优先）
         const neutralCities = this.game.map.tiles.filter(t => t.isCity && t.owner === null);
         if (neutralCities.length > 0) {
-            // 找离我方单位最近的中立城市
             const myUnits = this.game.players[this.playerId].units;
             let bestCity = null;
-            let minDist = Infinity;
+            let bestScore = -Infinity;
             
             for (const city of neutralCities) {
+                let minDist = Infinity;
                 for (const unit of myUnits) {
                     const tile = this.getUnitTile(unit);
                     if (!tile) continue;
                     const dist = Utils.hexDistance(tile.q, tile.r, city.q, city.r);
-                    if (dist < minDist) {
-                        minDist = dist;
-                        bestCity = city;
-                    }
+                    minDist = Math.min(minDist, dist);
+                }
+                const score = getCityStrategicVal(city) * 10 - minDist * 5;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestCity = city;
                 }
             }
             if (bestCity) return bestCity;
         }
         
-        // 然后找敌方城市：按局部敌我兵力比（threat.my / (threat.enemy+1)）以及距离/战略价值排序
+        // 然后找敌方城市
         const enemyCities = this.game.map.tiles.filter(t => t.isCity && t.owner === 1 - this.playerId);
         if (enemyCities.length > 0) {
-            // 预计算我方单位位置用于距离评分
             const myUnits = this.game.players[this.playerId].units;
 
             const scored = enemyCities.map(city => {
                 const threat = influenceMap ? influenceMap.getThreat(city) : { my: 0, enemy: 0 };
-                const ratio = (threat.my + 1) / (threat.enemy + 1); // 更高表示我方局部优势
+                const ratio = (threat.my + 1) / (threat.enemy + 1);
 
-                // 距离度量：优先使用“距我方基地”的距离以评估战略可达性
                 let minDist = Infinity;
                 const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
                 if (myBase) {
                     minDist = Utils.hexDistance(city.q, city.r, myBase.q, myBase.r);
                 } else {
-                    // 回退：使用最近我方单位的距离
                     for (const unit of myUnits) {
                         const tile = this.getUnitTile(unit);
                         if (!tile) continue;
@@ -579,10 +708,8 @@ class StrategicLayer {
                 }
                 if (!isFinite(minDist)) minDist = 20;
 
-                // 战略价值加分：基地 > 城市
-                const strategicVal = city.isBase ? 200 : (city.isCity ? 100 : 0);
+                const strategicVal = getCityStrategicVal(city);
 
-                // 组合评分：权重可后续参数化
                 const score = ratio * 1000 - minDist * 6 + strategicVal;
                 return { city, score, ratio, minDist, threat };
             });
@@ -599,7 +726,7 @@ class StrategicLayer {
     // 评估基地威胁
     evaluateBaseThreat(influenceMap) {
         const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
-        if (!myBase) return 0;
+        if (!myBase) return 100;
         
         let threat = 0;
         const enemies = this.game.players[1 - this.playerId].units;
@@ -611,27 +738,79 @@ class StrategicLayer {
             const dist = Utils.hexDistance(tile.q, tile.r, myBase.q, myBase.r);
             const threatRange = enemy.stats.movement + (enemy.stats.range || 1);
             
-            if (dist <= threatRange + 2) {
-                // 距离越近威胁越高
-                let unitThreat = (threatRange + 3 - dist) * 15;
-                
-                // 按兵种权重调整威胁（步兵仍然最高，但其它作战单位也会被考虑）
-                const unitThreatWeight = AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemy.type] || 1;
-                unitThreat *= unitThreatWeight;
-                
-                // 高攻击力单位威胁高
-                unitThreat += enemy.stats.attack * 0.5;
-                
-                threat += unitThreat;
+            // 三层衰减：近身威胁高，远处衰减快
+            let unitThreat = 0;
+            if (dist <= threatRange) {
+                // 一步可达：高威胁
+                unitThreat = 40 + enemy.stats.attack * 1.0;
+            } else if (dist <= threatRange + 1) {
+                // 两回合可达：中威胁，按距离衰减
+                unitThreat = (threatRange + 2 - dist) * 12;
+            } else if (dist <= threatRange + 2) {
+                // 三回合可达：低威胁，快速衰减
+                unitThreat = Math.max(0, (threatRange + 4 - dist) * 3);
             }
+            // 超过threatRange+2的完全忽略（缩小感知范围，避免远敌触发防守）
+            
+            const unitThreatWeight = AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemy.type] || 1;
+            unitThreat *= unitThreatWeight;
+            
+            // 步兵接近基地极危险（能占领），但仅限3格内
+            if (enemy.type === 'INFANTRY' && dist <= 3) unitThreat *= 2.0;
+            
+            // 忽略微小威胁（<5贡献）以避免大量远方敌军累积触发
+            if (unitThreat >= 5) threat += unitThreat;
         });
         
-        // 检查占领进度
         if (myBase.capturingPlayer === 1 - this.playerId) {
             threat += myBase.captureProgress * 10;
         }
         
+        // 附近受严重威胁的己方城市也会拉高基地威胁（仅计入真正危险的城市）
+        const allNearbyCities = this.game.map.tiles.filter(t =>
+            t.isCity && t.owner === this.playerId
+        );
+        let cityContributionTotal = 0;
+        for (const city of allNearbyCities) {
+            const distToBase = Utils.hexDistance(city.q, city.r, myBase.q, myBase.r);
+            if (distToBase > 4) continue; // 仅基地周边4格内的城市计入，更远的不算基地威胁
+            if (distToBase === 0) continue; // 跳过基地自身（已在上方单独计算）
+            
+            const cityThreat = this.getCityThreatLevel(city);
+            const isCaptured = city.capturingPlayer !== undefined && city.capturingPlayer !== null && city.capturingPlayer !== this.playerId;
+            
+            // 仅当城市真正面临威胁时才计入（威胁>15 或 正在被占）
+            if (cityThreat < 15 && !isCaptured) continue;
+            
+            const decay = Math.max(0.1, 1 - distToBase * 0.22);
+            // 被占领的城市计入大幅贡献；仅受威胁的城市计入较小贡献
+            let contrib = isCaptured ? cityThreat * 1.0 * decay : cityThreat * 0.25 * decay;
+            
+            // 类型调整
+            if (city.cityType === 'missile' || city.cityType === 'supply') contrib *= 1.0;
+            else if (city.cityType === 'metropolis') contrib *= 0.7;
+            else contrib *= 0.5;
+            
+            cityContributionTotal += contrib;
+        }
+        // 限制城市总贡献不超过 40，避免前线多城叠加导致威胁虚高
+        threat += Math.min(40, cityContributionTotal);
+        
         return Math.min(100, threat);
+    }
+    
+    getCityThreatLevel(city) {
+        const enemies = this.game.players[1 - this.playerId].units;
+        let threat = 0;
+        enemies.forEach(enemy => {
+            const tile = this.getUnitTile(enemy);
+            if (!tile) return;
+            const dist = Utils.hexDistance(tile.q, tile.r, city.q, city.r);
+            if (dist <= 6) {
+                threat += Math.max(0, (7 - dist) * 5);
+            }
+        });
+        return Math.min(80, threat); // 提升上限 50→80
     }
     
     // 评估扩张机会
@@ -666,6 +845,15 @@ class StrategicLayer {
         const enemyBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === 1 - this.playerId);
         if (!enemyBase) return 0;
         
+        // 检查敌方剩余城市数：城多时不急于攻基地
+        const enemyCities = this.game.map.tiles.filter(t => 
+            t.isCity && !t.isBase && t.owner === 1 - this.playerId
+        ).length;
+        
+        // 城多时大幅降低 attackValue，让战略层优先选择 EXPAND/PRESSURE
+        if (enemyCities >= 4) return 0;       // 4座以上城：绝不进攻基地
+        if (enemyCities >= 2) return 10;       // 2-3座城：微乎其微
+        
         let value = 0;
         
         // 检查敌方基地防守强度
@@ -677,7 +865,7 @@ class StrategicLayer {
         // 检查我方重装力量
         const myUnits = this.game.players[this.playerId].units;
         const heavyCount = myUnits.filter(u => u.type === 'HEAVY_TANK' || u.type === 'TANK').length;
-        const rangedCount = myUnits.filter(u => u.type === 'ARTILLERY' || u.type === 'BOMBER').length;
+        const rangedCount = myUnits.filter(u => u.type === 'ARTILLERY' || u.type === 'BOMBER' || u.type === 'HOWITZER' || u.type === 'LIGHT_ARTILLERY').length;
         
         value += heavyCount * 10;
         value += rangedCount * 8;
@@ -731,9 +919,17 @@ class StrategicLayer {
         
         this.game.map.tiles.forEach(tile => {
             let income = 0;
-            if (tile.isBase) income = CONFIG.INCOME.BASE;
-            else if (tile.isCity) income = CONFIG.INCOME.CITY;
-            else income = tile.income || 0;
+            if (tile.isCity || tile.isBase) {
+                if (tile.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[tile.cityType]) {
+                    income = CONFIG.CITY_CONFIG[tile.cityType].income;
+                } else if (tile.isBase) {
+                    income = CONFIG.INCOME.BASE;
+                } else {
+                    income = CONFIG.INCOME.CITY;
+                }
+            } else {
+                income = tile.income || 0;
+            }
             
             if (tile.owner === this.playerId || (tile.isBase && tile.baseOwner === this.playerId)) {
                 myIncome += income;
@@ -776,45 +972,68 @@ class StrategicLayer {
     
     // 获取生产优先级 - 更加多样化的兵种配置
     getProductionPriority(mode) {
+        let pri;
         switch (mode) {
             case 'DEFEND':
-                return {
+                pri = {
                     TANK: 0.20,
                     ARTILLERY: 0.18,
+                    LIGHT_ARTILLERY: 0.12,
                     FIGHTER: 0.10,
                     INFANTRY: 0.15,
                     HEAVY_TANK: 0.22,
-                    BOMBER: 0.18
+                    BOMBER: 0.18,
+                    SUPPLY_TRUCK: 0.22
                 };
+                break;
             case 'EXPAND':
-                return {
+                pri = {
                     INFANTRY: 0.30,
                     TANK: 0.20,
                     FIGHTER: 0.15,
                     BOMBER: 0.12,
                     ARTILLERY: 0.10,
-                    HEAVY_TANK: 0.10
+                    LIGHT_ARTILLERY: 0.08,
+                    HEAVY_TANK: 0.10,
+                    SUPPLY_TRUCK: 0.12
                 };
+                break;
             case 'ATTACK_CITY':
-                return {
+                pri = {
+                    INFANTRY: 0.25,
+                    HEAVY_TANK: 0.20,
+                    BOMBER: 0.18,
                     TANK: 0.15,
-                    INFANTRY: 0.20,  // 需要步兵占领
-                    BOMBER: 0.20,
-                    HEAVY_TANK: 0.22,
-                    FIGHTER: 0.11,
-                    ARTILLERY: 0.12
+                    ARTILLERY: 0.12,
+                    FIGHTER: 0.10,
+                    LIGHT_ARTILLERY: 0.08,
+                    SUPPLY_TRUCK: 0.25
                 };
+                break;
             case 'PRESSURE':
             default:
-                return {
+                pri = {
+                    INFANTRY: 0.25,
                     TANK: 0.18,
-                    FIGHTER: 0.15,
-                    BOMBER: 0.22,
-                    INFANTRY: 0.12,
-                    HEAVY_TANK: 0.22,
-                    ARTILLERY: 0.15
+                    HEAVY_TANK: 0.18,
+                    BOMBER: 0.15,
+                    ARTILLERY: 0.12,
+                    FIGHTER: 0.12,
+                    LIGHT_ARTILLERY: 0.08,
+                    SUPPLY_TRUCK: 0.24
                 };
+                break;
         }
+
+        // 海战模式：注入海军单位权重（海军至上，权重全面超越陆军）
+        if (this.game && this.game.gameMode === 'naval') {
+            pri.DESTROYER = 0.35;     // 最高权重——快速机动、性价比高，海军核心
+            pri.CRUISER = 0.30;       // 均衡型主力舰，对标/超越重坦
+            pri.BATTLESHIP = 0.25;    // 火力核心，远程轰击
+            pri.CARRIER = 0.22;       // 远程支援，超长射程
+        }
+
+        return pri;
     }
     
     // 获取目标优先级
@@ -825,10 +1044,10 @@ class StrategicLayer {
             case 'EXPAND':
                 return { captureNeutral: 1.0, captureEnemy: 0.6, defend: 0.4 };
             case 'ATTACK_CITY':
-                return { attackBase: 1.0, eliminateDefenders: 0.9, capture: 0.7 };
+                return { captureEnemy: 1.0, attackBase: 0.6, eliminateDefenders: 0.9, capture: 0.8 };  // 先夺城后攻基地
             case 'PRESSURE':
             default:
-                return { damage: 0.8, position: 0.7, economy: 0.6 };
+                return { captureEnemy: 0.9, damage: 0.8, position: 0.7, economy: 0.6 };  // 施压以夺城为核心
         }
     }
     
@@ -868,6 +1087,7 @@ class UnifiedEvaluator {
             TANK: 60,
             HEAVY_TANK: 90,
             ARTILLERY: 50,
+            LIGHT_ARTILLERY: 55,
             FIGHTER: 80,
             BOMBER: 120
         };
@@ -878,16 +1098,17 @@ class UnifiedEvaluator {
             TANK: 1.8,
             HEAVY_TANK: 2.2,
             ARTILLERY: 2.5,
+            LIGHT_ARTILLERY: 2.0,
             FIGHTER: 1.9,
             BOMBER: 2.0
         };
 
-        // 城市/远程相关额外奖励（统一管理，防止多处叠加）
-        this.cityDefenderAttackBonus = 25;   // 对城市守军的普通打击奖励
-        this.cityDefenderKillBonus = 20;     // 击杀城市守军额外奖励
+        // 城市/远程相关额外奖励（提升以强化城市防守意识）
+        this.cityDefenderAttackBonus = 65;   // 对城市守军的普通打击奖励 (↑40→65)
+        this.cityDefenderKillBonus = 55;     // 击杀城市守军额外奖励 (↑35→55)
         this.remoteAttackBonus = 20;         // 远程攻击通用奖励
-        // 对城市守军 + 远程 + 击杀三者的叠加上限（禁止三重叠加）
-        this.cityExtraCap = this.cityDefenderAttackBonus + this.cityDefenderKillBonus; // 25+20=45
+        // 对城市守军 + 远程 + 击杀三者的叠加上限
+        this.cityExtraCap = this.cityDefenderAttackBonus + this.cityDefenderKillBonus; // 65+55=120
     }
     
     // 评估游戏状态（相对于playerId）
@@ -915,11 +1136,15 @@ class UnifiedEvaluator {
             const value = this.unitValues[unit.type] || 50;
             const hpRatio = unit.currentHealth / (unit.stats?.health || 100);
             
-            // Material
-            material += value;
+            // 老兵/将领价值乘数：每级 +20%，将领额外 ×1.5
+            let vetMult = 1 + (unit.level || 0) * 0.2;
+            if (unit.isGeneral) vetMult += 0.5;
+            
+            // Material（计入老兵/将领加成）
+            material += value * vetMult;
             
             // HP Remaining
-            hpRemaining += value * hpRatio;
+            hpRemaining += value * hpRatio * vetMult;
             
             // Position Value（需要找到单位位置）
             const tiles = state.tiles || [];
@@ -931,12 +1156,18 @@ class UnifiedEvaluator {
             }
         }
         
-        // Objective Value（领土控制）
+        // Objective Value（领土控制——按城市类型加权收入）
         const tiles = state.tiles || [];
         for (const tile of tiles) {
             if (tile.owner === playerId) {
                 if (tile.isBase) objectiveValue += 150;
-                else if (tile.isCity) objectiveValue += 80;
+                else if (tile.isCity) {
+                    let cityVal = 80;
+                    if (tile.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[tile.cityType]) {
+                        cityVal = Math.round(CONFIG.CITY_CONFIG[tile.cityType].income / 5);
+                    }
+                    objectiveValue += cityVal;
+                }
                 else objectiveValue += 5;
             }
         }
@@ -1100,6 +1331,10 @@ class CombatCalculator {
         const attackerEfficiency = Math.sqrt(attacker.currentHealth / attacker.stats.health);
         const defenderEfficiency = Math.sqrt(defender.currentHealth / defender.stats.health);
         
+        // 老兵/将领加成
+        const attackerVetMult = attacker.getVeterancyMultiplier ? attacker.getVeterancyMultiplier(true) : 1;
+        const defenderVetMult = defender.getVeterancyMultiplier ? defender.getVeterancyMultiplier(false) : 1;
+        
         // 计算攻击者地形攻击加成
         let attackBonus = 0;
         if (attackerTile && CONFIG.TERRAIN_ATTACK_BONUS[attackerTile.terrain]) {
@@ -1108,45 +1343,119 @@ class CombatCalculator {
                 attackBonus = bonuses[attacker.type];
             }
         }
-        
+        // 步兵/特种兵 Lv2：森林/山地额外攻击加成
+        if ((attacker.type === 'INFANTRY' || attacker.type === 'COMMANDO') && attackerTile && (attackerTile.terrain === 'forest' || attackerTile.terrain === 'mountain')) {
+            if ((attacker._talentForestBonus || 0) > 0) {
+                attackBonus += attacker._talentForestBonus;
+            }
+        }
+
         // 计算防御者地形防御加成
         let defenseBonus = 0;
         if (defenderTile.isBase) defenseBonus = 1.2;
         else if (defenderTile.terrain === 'mountain') defenseBonus = 0.8;
         else if (defenderTile.terrain === 'forest') defenseBonus = 0.3;
         else if (defenderTile.isCity) defenseBonus = 0.4;
+
+        // 步兵/特种兵 Lv1：在己方领土上防御 +30%
+        if ((defender.type === 'INFANTRY' || defender.type === 'COMMANDO') && defenderTile.owner === defender.owner) {
+            const game = this.gameRef || (typeof this._gameRef !== 'undefined' ? this._gameRef : null);
+            if (game) {
+                const defPlayer = game.players[defender.owner];
+                if (defPlayer && defPlayer.hasTalent && defPlayer.hasTalent('infantry', 1)) {
+                    defenseBonus += CONFIG.TALENTS.infantry.levels[0].territoryDefBonus;
+                }
+            }
+        }
         
-        // 计算实际攻击力和防御力
-        const effectiveAttack = attacker.stats.attack * attackerEfficiency * (1 + attackBonus);
-        const effectiveDefense = defender.stats.defense * defenderEfficiency * (1 + defenseBonus);
+        // 计算实际攻击力和防御力（加入老兵/将领系数 + 士气修正 + 天赋修正）
+        const talentAtkBonus = (attacker._talentAtkBonus || 0);
+        const talentDefBonus = (defender._talentDefBonus || 0);
+        const moraleAtk = (attacker.moraleAtkMod || 0);
+        const moraleDef = (defender.moraleDefMod || 0);
+        const supplyAtkMod = (attacker._supplyAtkMod || 0);
+        const supplyDefMod = (defender._supplyDefMod || 0);
+        const weatherAtkMod = (attacker._weatherAtkMod || 0);
+        const weatherDefMod = (defender._weatherDefMod || 0);
+        let effectiveAttack = attacker.stats.attack * attackerVetMult * attackerEfficiency * (1 + attackBonus) * (1 + moraleAtk) * (1 + talentAtkBonus) * (1 + supplyAtkMod) * (1 + weatherAtkMod);
+        // 兵种克制加成
+        if (attacker.stats.bonusVs && attacker.stats.bonusVs[defender.type]) {
+            effectiveAttack *= (1 + attacker.stats.bonusVs[defender.type]);
+        }
+        // 特种兵隐匿状态：攻击伤害翻倍（+100%）
+        if (attacker.type === 'COMMANDO' && attacker._isHidden) {
+            effectiveAttack *= 2;
+        }
+        const effectiveDefense = defender.stats.defense * defenderVetMult * defenderEfficiency * (1 + defenseBonus) * (1 + moraleDef) * (1 + talentDefBonus) * (1 + supplyDefMod) * (1 + weatherDefMod);
         
         // 计算伤害
-        const damage = Math.max(1, Math.round(effectiveAttack - effectiveDefense * 0.5));
+        let damage = Math.max(1, Math.round(effectiveAttack - effectiveDefense * 0.5));
+
+        // 航空天赋Lv3：空军受到地面部队伤害 -50%
+        const isGroundUnit = ['INFANTRY', 'TANK', 'HEAVY_TANK', 'ARTILLERY', 'LIGHT_ARTILLERY', 'COMMANDO', 'HOWITZER', 'SUPPLY_TRUCK'].includes(attacker.type);
+        const isAirUnit = ['FIGHTER', 'BOMBER'].includes(defender.type);
+        if (isGroundUnit && isAirUnit && (defender._talentAviationGroundDr || 0) > 0) {
+            damage = Math.max(1, Math.round(damage * (1 - defender._talentAviationGroundDr)));
+        }
+
+        // 特种兵隐匿状态：受到所有伤害降低80%
+        if (defender.type === 'COMMANDO' && defender._isHidden) {
+            damage = Math.max(1, Math.round(damage * 0.2));
+        }
         
-        // 计算距离和是否远程
+        // 计算距离和是否远程（天气可能限制射程）
         const distance = Utils.hexDistance(attackerTile.q, attackerTile.r, defenderTile.q, defenderTile.r);
-        const range = attacker.stats.range || 1;
+        const baseRange = attacker.stats.range || 1;
+        const range = attacker._weatherRangeCap > 0 ? Math.min(baseRange, attacker._weatherRangeCap) : baseRange;
+        const minRange = attacker.stats.minRange || 1;
+        // 最小射程检查：榴弹炮无法攻击距离小于 minRange 的目标
+        if (distance < minRange) {
+            return { damage: 0, counterDamage: 0, canKill: false, attackerDestroyed: false, targetDestroyed: false, blockedByMinRange: true };
+        }
         const isRangedAttack = range > 1 && distance > 1;
+
+        // 隐匿特种兵免疫远程攻击
+        const defenderIsHiddenCommando = defender.type === 'COMMANDO' && defender._isHidden;
+        if (defenderIsHiddenCommando && isRangedAttack) {
+            return { damage: 0, counterDamage: 0, canKill: false, attackerDestroyed: false, targetDestroyed: false, blockedByStealth: true };
+        }
         
         // 判断是否能击杀
         const canKill = damage >= defender.currentHealth;
         
-        // 计算反击伤害
+        // 计算反击伤害（防御方攻击时也受老兵加成 + 天赋加成）
+        // 榴弹炮无法反击（最小射程2，无法攻击邻格单位）
         let counterDamage = 0;
         const isArtillery = attacker.type === 'ARTILLERY';
-        const shouldCounter = !isRangedAttack && !(isArtillery && canKill);
+        const defenderIsHowitzer = defender.type === 'HOWITZER';
+        const defenderIsCarrier = defender.type === 'CARRIER';
+        const attackerIsHiddenCommando = attacker.type === 'COMMANDO' && attacker._isHidden;
+        const shouldCounter = !isRangedAttack && !(isArtillery && canKill) && !defenderIsHiddenCommando && !attackerIsHiddenCommando && !defenderIsHowitzer && !defenderIsCarrier;
         
         if (shouldCounter) {
-            const effectiveCounterAttack = defender.stats.attack * defenderEfficiency;
-            const attackerDefense = attacker.stats.defense * attackerEfficiency;
+            const defenderAttackVetMult = defender.getVeterancyMultiplier ? defender.getVeterancyMultiplier(true) : 1;
+            const defenderTalentAtk = (defender._talentAtkBonus || 0);
+            const defenderMoraleAtk = (defender.moraleAtkMod || 0);
+            const effectiveCounterAttack = defender.stats.attack * defenderAttackVetMult * defenderEfficiency * (1 + defenderMoraleAtk) * (1 + defenderTalentAtk) * (1 + (defender._supplyAtkMod || 0)) * (1 + (defender._weatherAtkMod || 0));
+            const attackerDefenseVetMult = attacker.getVeterancyMultiplier ? attacker.getVeterancyMultiplier(false) : 1;
+            const attackerTalentDef = (attacker._talentDefBonus || 0);
+            const attackerMoraleDef = (attacker.moraleDefMod || 0);
+            const attackerDefense = attacker.stats.defense * attackerDefenseVetMult * attackerEfficiency * (1 + attackerMoraleDef) * (1 + attackerTalentDef) * (1 + (attacker._supplyDefMod || 0)) * (1 + (attacker._weatherDefMod || 0));
             
             let counterMultiplier = 0.6;
             let defenseMultiplier = 0.4;
-            if (defender.type === 'ARTILLERY' || defender.type === 'BOMBER') {
+            if (defender.type === 'ARTILLERY' || defender.type === 'BOMBER' || defender.type === 'LIGHT_ARTILLERY' || defender.type === 'HOWITZER' || defender.type === 'CARRIER') {
                 counterMultiplier = 0.3;
                 defenseMultiplier = 0.2;
             }
             counterDamage = Math.max(1, Math.round(effectiveCounterAttack * counterMultiplier - attackerDefense * defenseMultiplier));
+
+            // 航空天赋Lv3：空军受到地面部队反击伤害 -50%
+            const isAttackerAir = ['FIGHTER', 'BOMBER'].includes(attacker.type);
+            const isDefenderGround = ['INFANTRY', 'TANK', 'HEAVY_TANK', 'ARTILLERY', 'LIGHT_ARTILLERY', 'COMMANDO', 'SUPPLY_TRUCK'].includes(defender.type);
+            if (isAttackerAir && isDefenderGround && (attacker._talentAviationGroundDr || 0) > 0) {
+                counterDamage = Math.max(1, Math.round(counterDamage * (1 - attacker._talentAviationGroundDr)));
+            }
         }
         
         // 计算战后状态
@@ -1158,16 +1467,35 @@ class CombatCalculator {
         const attackerValueLost = (counterDamage / attacker.stats.health) * attacker.stats.cost;
         const valueExchange = defenderValueLost - attackerValueLost;
         
-        // 计算溅射伤害（轰炸机）
+        // 计算溅射伤害（轰炸机同格溅射 + 榴弹炮邻格溅射）
         let splashDamage = 0;
         let splashTargets = 0;
         if (attacker.stats.areaAttack && defenderTile.units) {
+            const splashRate = (attacker._talentSplashRate !== null && attacker._talentSplashRate !== undefined)
+                ? attacker._talentSplashRate
+                : 0.40;
             defenderTile.units.forEach(unit => {
                 if (unit !== defender && unit.owner !== attacker.owner) {
-                    splashDamage += Math.max(1, Math.round(damage * 0.40));
+                    splashDamage += Math.max(1, Math.round(damage * splashRate));
                     splashTargets++;
                 }
             });
+        }
+        // 榴弹炮6格邻格溅射预测（仅对邻格顶层敌军造成伤害）
+        if (attacker.stats.howitzerSplash && this.game && this.game.map) {
+            const neighbors = this.game.map.getNeighbors(defenderTile.q, defenderTile.r);
+            for (const neighbor of neighbors) {
+                if (!neighbor || !neighbor.units || neighbor.units.length === 0) continue;
+                const topUnit = neighbor.units[0];
+                if (topUnit.owner !== attacker.owner) {
+                    if (topUnit.type === 'COMMANDO' && topUnit._isHidden) continue;
+                    const perTargetDmg = this.game.calculateHowitzerSplashDamage
+                        ? this.game.calculateHowitzerSplashDamage(attacker, topUnit, neighbor)
+                        : Math.max(1, Math.round(damage * 0.40));
+                    splashDamage += perTargetDmg;
+                    splashTargets++;
+                }
+            }
         }
         
         return {
@@ -1192,48 +1520,57 @@ class CombatCalculator {
     // 计算单位的威胁范围（移动+攻击）
     getThreatRange(unit, unitTile) {
         const movement = unit.movementLeft;
-        const attackRange = unit.stats.range || 1;
+        const baseRange = unit.stats.range || 1;
+        const attackRange = unit._weatherRangeCap > 0 ? Math.min(baseRange, unit._weatherRangeCap) : baseRange;
         return movement + attackRange;
     }
     
-    // 计算单位能否攻击到目标（考虑移动）
+    // 计算单位能否攻击到目标（考虑移动和最小射程）
     canReachAndAttack(unit, unitTile, targetTile) {
         const distance = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
-        const range = unit.stats.range || 1;
+        const baseRange = unit.stats.range || 1;
+        const range = unit._weatherRangeCap > 0 ? Math.min(baseRange, unit._weatherRangeCap) : baseRange;
+        const minRange = unit.stats.minRange || 1;
+        // 榴弹炮在雾天完全无法攻击（射程上限1 < 最小射程2）
+        if (minRange > range) return false;
         const movement = unit.movementLeft;
         
         // 直接在攻击范围内
-        if (distance <= range) {
-            const requiredMovement = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER') ? 2 : 1;
+        if (distance >= minRange && distance <= range) {
+            const requiredMovement = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'HOWITZER', 'BATTLESHIP'].includes(unit.type) ? 2 : 1;
             return movement >= requiredMovement;
         }
         
         // 需要移动后攻击
         const requiredMovement = distance - range;
-        const attackCost = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER') ? 2 : 1;
+        const attackCost = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'HOWITZER', 'BATTLESHIP'].includes(unit.type) ? 2 : 1;
         return movement >= requiredMovement + attackCost;
     }
     
     // 找到攻击目标的最佳位置
-    findBestAttackPosition(unit, unitTile, targetTile) {
-        const range = unit.stats.range || 1;
+    findBestAttackPosition(unit, unitTile, targetTile, influenceMap = null) {
+        const baseRange = unit.stats.range || 1;
+        const range = unit._weatherRangeCap > 0 ? Math.min(baseRange, unit._weatherRangeCap) : baseRange;
+        const minRange = unit.stats.minRange || 1;
+        // 榴弹炮在雾天完全无法攻击
+        if (minRange > range) return null;
         const movement = unit.movementLeft;
-        const attackCost = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER') ? 2 : 1;
+        const attackCost = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'HOWITZER', 'BATTLESHIP'].includes(unit.type) ? 2 : 1;
         
         let bestPosition = null;
         let bestScore = -Infinity;
         
         // 如果已经在范围内，检查当前位置
         const currentDist = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
-        if (currentDist <= range && movement >= attackCost) {
+        if (currentDist >= minRange && currentDist <= range && movement >= attackCost) {
             bestPosition = unitTile;
-            bestScore = this.evaluateAttackPosition(unitTile, unit.type);
+            bestScore = this.evaluateAttackPosition(unitTile, unit.type, influenceMap);
         }
         
         // 搜索所有可能的攻击位置
         for (const tile of this.game.map.tiles) {
             const distToTarget = Utils.hexDistance(tile.q, tile.r, targetTile.q, targetTile.r);
-            if (distToTarget > range || distToTarget === 0) continue;
+            if (distToTarget < minRange || distToTarget > range) continue;
             
             const distFromUnit = Utils.hexDistance(unitTile.q, unitTile.r, tile.q, tile.r);
             const moveCost = this.calculateMoveCost(unit, unitTile, tile);
@@ -1241,7 +1578,7 @@ class CombatCalculator {
             if (moveCost + attackCost > movement) continue;
             if (!this.game.map.isPassable(tile, unit)) continue;
             
-            const score = this.evaluateAttackPosition(tile, unit.type) - moveCost * 2;
+            const score = this.evaluateAttackPosition(tile, unit.type, influenceMap) - moveCost * 2;
             if (score > bestScore) {
                 bestScore = score;
                 bestPosition = tile;
@@ -1252,7 +1589,7 @@ class CombatCalculator {
     }
     
     // 评估攻击位置的优劣
-    evaluateAttackPosition(tile, unitType) {
+    evaluateAttackPosition(tile, unitType, influenceMap = null) {
         let score = 0;
         
         // 地形攻击加成
@@ -1267,6 +1604,25 @@ class CombatCalculator {
         else if (tile.terrain === 'forest') score += 6;
         else if (tile.isCity) score += 8;
         
+        // 【ZOC走位保护】脆弱单位远离敌方火力覆盖区，肉盾单位上前掩护
+        if (influenceMap != null) {
+            const threat = influenceMap.getThreat(tile);
+            
+            if (['ARTILLERY', 'BOMBER'].includes(unitType)) {
+                // 如果该地块敌方火力威胁大，大幅惩罚！强制要求站在肉盾后面打人
+                if (threat.enemy > threat.my) {
+                    score -= (threat.enemy - threat.my) * 3; // 致命惩罚
+                } else if (threat.enemy > 0) {
+                    score -= threat.enemy * 1.5;
+                }
+            } else if (['INFANTRY', 'TANK', 'HEAVY_TANK'].includes(unitType)) {
+                // 鼓励近战/肉盾单位移动到有敌方火力的点，充当前排
+                if (threat.enemy > 0) {
+                    score += threat.enemy * 0.5; // 前排奖励
+                }
+            }
+        }
+
         return score;
     }
     
@@ -1275,10 +1631,10 @@ class CombatCalculator {
         const distance = Utils.hexDistance(from.q, from.r, to.q, to.r);
         // 简化：按直线距离计算，山地和森林额外代价
         let baseCost = distance;
-        if (to.terrain === 'mountain' && (unit.type === 'TANK' || unit.type === 'HEAVY_TANK' || unit.type === 'ARTILLERY')) {
+        if (to.terrain === 'mountain' && (unit.type === 'TANK' || unit.type === 'HEAVY_TANK' || unit.type === 'ARTILLERY' || unit.type === 'HOWITZER' || unit.type === 'SUPPLY_TRUCK')) {
             baseCost += 1;
         }
-        if (to.terrain === 'forest' && (unit.type === 'TANK' || unit.type === 'HEAVY_TANK')) {
+        if (to.terrain === 'forest' && (unit.type === 'TANK' || unit.type === 'HEAVY_TANK' || unit.type === 'SUPPLY_TRUCK')) {
             baseCost += 1;
         }
         return baseCost;
@@ -1339,15 +1695,22 @@ class PositionEvaluator {
         const healthRatio = unit.currentHealth / unit.stats.health;
         const efficiency = Math.sqrt(healthRatio);
         
+        // 老兵/将领加成
+        let vetMult = 1 + (unit.level || 0) * CONFIG.VETERANCY.ATTACK_BONUS;
+        if (unit.isGeneral) vetMult += 0.8; // 将领额外强化
+        
         // 基础战斗力
-        const basePower = unit.stats.attack * efficiency + unit.stats.defense * efficiency * 0.5;
+        const basePower = (unit.stats.attack * efficiency + unit.stats.defense * efficiency * 0.5) * vetMult;
         
         // 特殊能力加成
         let specialBonus = 1.0;
         if (unit.stats.range > 1) specialBonus += 0.3; // 远程优势
         if (unit.stats.areaAttack) specialBonus += 0.4; // 范围攻击
         if (unit.stats.killRefund) specialBonus += 0.2; // 连击能力
-        if (unit.type === 'INFANTRY') specialBonus += 0.5; // 占领能力
+        if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') specialBonus += 0.5; // 占领能力
+        // 隐匿特种兵：高爆发偷袭价值
+        if (unit.type === 'COMMANDO' && unit._isHidden) specialBonus += 0.6; // 双倍伤害+无反击+80%减伤
+        if (unit.isGeneral) specialBonus += 0.4; // 将领光环+回血价值
         
         // 费用效率加权
         const costWeight = Math.sqrt(unit.stats.cost / 100);
@@ -1374,11 +1737,20 @@ class PositionEvaluator {
         let income = 0;
         this.game.map.tiles.forEach(tile => {
             if (tile.owner === playerId) {
-                if (tile.isBase) income += CONFIG.INCOME.BASE;
+                // 敌军占领的城市/基地不提供收入（与player.js的collectIncome保持一致）
+                if (tile.units && tile.units.length > 0 && tile.units[0].owner !== playerId) return;
+                if ((tile.isCity || tile.isBase) && tile.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[tile.cityType]) {
+                    income += CONFIG.CITY_CONFIG[tile.cityType].income;
+                } else if (tile.isBase) income += CONFIG.INCOME.BASE;
                 else if (tile.isCity) income += CONFIG.INCOME.CITY;
                 else income += tile.income || 0;
             }
         });
+        // 场景收入倍率
+        const player = this.game.players[playerId];
+        if (player && player._scenarioIncomeMult && player._scenarioIncomeMult !== 1) {
+            income = Math.round(income * player._scenarioIncomeMult);
+        }
         return income;
     }
     
@@ -1456,7 +1828,7 @@ class PositionEvaluator {
                 if (!tile) return;
                 const dist = Utils.hexDistance(tile.q, tile.r, enemyBase.q, enemyBase.r);
                 minDist = Math.min(minDist, dist);
-                if (unit.type === 'INFANTRY' && dist <= 3) hasInfantryNearby = true;
+                if ((unit.type === 'INFANTRY' || unit.type === 'COMMANDO') && dist <= 3) hasInfantryNearby = true;
             });
             
             // 距离越近分数越高
@@ -1480,7 +1852,7 @@ class PositionEvaluator {
                 if (!tile) return;
                 const dist = Utils.hexDistance(tile.q, tile.r, myBase.q, myBase.r);
                 if (dist <= 3) score -= 20;
-                if (unit.type === 'INFANTRY' && dist <= 2) score -= 30;
+                if ((unit.type === 'INFANTRY' || unit.type === 'COMMANDO') && dist <= 2) score -= 30;
             });
         }
         
@@ -1636,13 +2008,13 @@ class InfluenceMap {
                 
                 // 计算移动代价
                 let moveCost = 1;
-                if (neighbor.terrain === 'water' && !['FIGHTER', 'BOMBER'].includes(unit.type)) {
+                if (neighbor.terrain === 'water' && !['FIGHTER', 'BOMBER', 'DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(unit.type) && !unit._canEnterWater) {
                     continue; // 无法通过
                 }
-                if (neighbor.terrain === 'mountain' && ['TANK', 'HEAVY_TANK', 'ARTILLERY'].includes(unit.type)) {
+                if (neighbor.terrain === 'mountain' && ['TANK', 'HEAVY_TANK', 'ARTILLERY', 'SUPPLY_TRUCK'].includes(unit.type)) {
                     moveCost = 2;
                 }
-                if (neighbor.terrain === 'forest' && ['TANK', 'HEAVY_TANK'].includes(unit.type)) {
+                if (neighbor.terrain === 'forest' && ['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unit.type)) {
                     moveCost = 2;
                 }
                 
@@ -1764,7 +2136,7 @@ class InfluenceMap {
         const targets = [];
         
         this.game.map.tiles.forEach(tile => {
-            if (tile.terrain === 'water') return;
+            if (tile.terrain === 'water' && this.game.gameMode !== 'naval') return;
             
             const threat = this.getThreat(tile);
             const influence = this.getInfluence(tile);
@@ -1834,7 +2206,26 @@ class TacticalCoordinator {
             const attackerTile = this.getUnitTile(attacker);
             if (!attackerTile) continue;
             
-            for (const defender of enemyUnits) {
+            // 榴弹炮：按目标格邻格敌军密度排序，优先评估集群中心
+            let defendersToCheck = enemyUnits;
+            if (attacker.type === 'HOWITZER') {
+                const scored = enemyUnits.map(def => {
+                    const dt = this.getUnitTile(def);
+                    if (!dt) return { def, score: -1 };
+                    let neighborEnemies = 0;
+                    try {
+                        const neighbors = this.game.map.getNeighbors(dt.q, dt.r);
+                        for (const n of neighbors) {
+                            if (n && n.units) neighborEnemies += n.units.filter(u => u.owner !== this.playerId).length;
+                        }
+                    } catch (e) {}
+                    return { def, score: neighborEnemies };
+                });
+                scored.sort((a, b) => b.score - a.score);
+                defendersToCheck = scored.map(s => s.def);
+            }
+            
+            for (const defender of defendersToCheck) {
                 const defenderTile = this.getUnitTile(defender);
                 if (!defenderTile) continue;
                 
@@ -1844,14 +2235,14 @@ class TacticalCoordinator {
                 }
                 
                 // 找到最佳攻击位置
-                const bestPos = this.combatCalc.findBestAttackPosition(attacker, attackerTile, defenderTile);
+                const bestPos = this.combatCalc.findBestAttackPosition(attacker, attackerTile, defenderTile, influenceMap);
                 if (!bestPos) continue;
                 
                 // 预测战斗结果
                 const prediction = this.combatCalc.predictCombat(attacker, defender, bestPos, defenderTile);
                 
                 // 计算攻击优先级分数
-                const priority = this.calculateAttackPriority(attacker, defender, prediction, defenderTile, influenceMap);
+                const priority = this.calculateAttackPriority(attacker, defender, prediction, defenderTile, influenceMap, bestPos);
                 
                 allAttacks.push({
                     attacker,
@@ -1873,7 +2264,7 @@ class TacticalCoordinator {
     }
     
     // 计算攻击优先级
-    calculateAttackPriority(attacker, defender, prediction, defenderTile, influenceMap) {
+    calculateAttackPriority(attacker, defender, prediction, defenderTile, influenceMap, attackerTile) {
         let priority = 0;
         
         // 1. 能击杀的优先（+500）
@@ -1881,6 +2272,11 @@ class TacticalCoordinator {
             priority += 500;
             // 击杀高价值目标更优先
             priority += defender.stats.cost / 10;
+            
+            // 【重型坦克连击加成】如果有击杀返还行动力特性，极高优先去收割
+            if (attacker.stats.killRefund) {
+                priority += 1200; // 确保必定优先利用重型坦克的连击能力
+            }
         }
         
         // 2. 会死亡的降低优先级
@@ -1913,13 +2309,49 @@ class TacticalCoordinator {
         // 7. 攻击者是远程单位，优先使用（先手优势）
         if (attacker.type === 'ARTILLERY') priority += 50;
         if (attacker.type === 'BOMBER') priority += 60;
+        if (attacker.type === 'HOWITZER') priority += 70;
         
         // 8. 集火加成（如果目标已经被其他单位选为目标）
         // 这会在resolveAttackConflicts中处理
         
-        // 9. 溅射伤害加成
+        // 9. 溅射伤害加成（榴弹炮加大权重，优先攻击集群中心）
         if (prediction.splashTargets > 0) {
-            priority += prediction.splashDamage * 0.5;
+            const splashWeight = attacker.type === 'HOWITZER' ? 3.0 : 0.5;
+            priority += prediction.splashDamage * splashWeight;
+        }
+        
+        // 10. 榴弹炮集群中心加成：周围敌军越多，越优先攻击
+        if (attacker.type === 'HOWITZER' && defenderTile) {
+            try {
+                const map = this.game.map;
+                const neighbors = map.getNeighbors(defenderTile.q, defenderTile.r);
+                let neighborEnemyCount = 0;
+                for (const n of neighbors) {
+                    if (n && n.units) {
+                        neighborEnemyCount += n.units.filter(u => u.owner !== this.playerId).length;
+                    }
+                }
+                if (neighborEnemyCount >= 1) {
+                    priority += neighborEnemyCount * 200; // 每个邻格敌军+200，强力吸引炮火
+                }
+            } catch (e) {}
+        }
+        
+        // 10. 补给线惩罚：攻击位置远离己方城市时减分
+        if (attackerTile && CONFIG.SUPPLY) {
+            const map = this.game.map;
+            const ownCities = map.tiles.filter(t => (t.isCity || t.isBase) && t.owner === this.playerId);
+            if (ownCities.length === 0) {
+                priority -= 120;
+            } else {
+                let minDist = Infinity;
+                for (const city of ownCities) {
+                    const dist = Utils.hexDistance(attackerTile.q, attackerTile.r, city.q, city.r);
+                    if (dist < minDist) minDist = dist;
+                }
+                if (minDist > CONFIG.SUPPLY.LOW_RANGE) priority -= 100;
+                else if (minDist > CONFIG.SUPPLY.FULL_RANGE) priority -= 35;
+            }
         }
         
         return priority;
@@ -1991,7 +2423,7 @@ class TacticalCoordinator {
                 if (!unitTile) return null;
                 if (!this.combatCalc.canReachAndAttack(unit, unitTile, targetTile)) return null;
                 
-                const bestPos = this.combatCalc.findBestAttackPosition(unit, unitTile, targetTile);
+                const bestPos = this.combatCalc.findBestAttackPosition(unit, unitTile, targetTile, influenceMap, influenceMap);
                 if (!bestPos) return null;
                 
                 const prediction = this.combatCalc.predictCombat(unit, defender, bestPos, targetTile);
@@ -2067,7 +2499,8 @@ class TacticalCoordinator {
         for (const [key, data] of densityMap) {
             // 检查轰炸机是否能到达
             const dist = Utils.hexDistance(bomberTile.q, bomberTile.r, data.tile.q, data.tile.r);
-            const range = bomber.stats.range || 2;
+            const baseRange = bomber.stats.range || 2;
+            const range = bomber._weatherRangeCap > 0 ? Math.min(baseRange, bomber._weatherRangeCap) : baseRange;
             const movement = bomber.movementLeft;
             
             if (dist > movement + range) continue;
@@ -2110,6 +2543,7 @@ class TacticalCoordinator {
     // 【新增】火炮安全距离计算 - 动态风筝策略
     findSafeArtilleryPosition(artillery, artilleryTile, targetTile) {
         const range = artillery.stats.range || 2;
+        const minRange = artillery.stats.minRange || 1;
         const movement = artillery.movementLeft;
         const enemies = this.game.players[1 - this.playerId].units;
         
@@ -2139,7 +2573,7 @@ class TacticalCoordinator {
             if (distFromCurrent > movement) continue;
             
             const distToTarget = Utils.hexDistance(tile.q, tile.r, targetTile.q, targetTile.r);
-            if (distToTarget > range) continue; // 必须能攻击目标
+            if (distToTarget < minRange || distToTarget > range) continue; // 必须在有效射程内
             
             // 计算安全分数
             let safetyScore = 0;
@@ -2366,8 +2800,8 @@ class BeamSearchEngine {
             const attackActions = this.generateAttackActions(state, unit, unitTile, strategicContext);
             actionGroups.attack.push(...attackActions);
             
-            // 2. 生成占领动作（仅步兵）
-            if (unit.type === 'INFANTRY') {
+            // 2. 生成占领动作（步兵/特种兵）
+            if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') {
                 const captureActions = this.generateCaptureActions(state, unit, unitTile);
                 actionGroups.capture.push(...captureActions);
             }
@@ -2410,8 +2844,12 @@ class BeamSearchEngine {
     generateAttackActions(state, unit, unitTile, strategicContext) {
         const actions = [];
         const enemyUnits = state.players[1 - this.playerId].units.filter(e => e.currentHealth > 0);
-        const range = unit.stats?.range || 1;
-        const movement = unit.stats?.movement || 2;
+        const baseRange = unit.stats?.range || 1;
+        const range = unit._weatherRangeCap > 0 ? Math.min(baseRange, unit._weatherRangeCap) : baseRange;
+        const minRange = unit.stats?.minRange || 1;
+        // 榴弹炮在雾天完全无法攻击
+        if (minRange > range) return [];
+        const movement = unit.movementLeft || unit.stats?.movement || 2;
         
         // 获取可到达的位置
         const reachableTiles = this.getReachableTiles(state, unit, unitTile, movement);
@@ -2422,7 +2860,7 @@ class BeamSearchEngine {
                 if (!enemyTile) continue;
                 
                 const dist = Utils.hexDistance(moveTile.q, moveTile.r, enemyTile.q, enemyTile.r);
-                if (dist > range) continue;
+                if (dist < minRange || dist > range) continue;
                 
                 // 预测战斗结果
                 const combatResult = this.combatCalc.predictCombat(unit, enemy, moveTile, enemyTile);
@@ -2446,13 +2884,46 @@ class BeamSearchEngine {
                 }
                 
                 // 高价值目标加成
-                if (['HEAVY_TANK', 'BOMBER'].includes(enemy.type)) {
+                if (['HEAVY_TANK', 'BOMBER', 'HOWITZER'].includes(enemy.type)) {
                     score += 50;
                 }
                 
                 // 残血目标加成
                 if (enemy.currentHealth < enemy.stats.health * 0.3) {
                     score += 100;
+                }
+
+                // 榴弹炮溅射集群加成
+                if (unit.type === 'HOWITZER' && combatResult.splashTargets > 0) {
+                    score += combatResult.splashDamage * 3.0; // 溅射伤害高权重
+                    // 额外：邻格敌军数量大加成
+                    try {
+                        let neighborEnemyCount = 0;
+                        const stateMap = this.game ? this.game.map : null;
+                        if (stateMap) {
+                            const neighbors = stateMap.getNeighbors(enemyTile.q, enemyTile.r);
+                            for (const n of neighbors) {
+                                if (n && n.units) neighborEnemyCount += n.units.filter(u => u.owner !== this.playerId).length;
+                            }
+                        }
+                        score += neighborEnemyCount * 200;
+                    } catch (e) {}
+                }
+                
+                // 远程攻击安全加成（火炮/轰炸机在安全距离攻击应获更高评分）
+                if ((unit.stats.range || 1) > 1 && dist > 1) {
+                    score += 70; // 与 TacticalCoordinator 一致
+                }
+                
+                // 补给线惩罚：攻击位置远离己方城市时减分
+                score += this.getSupplyPenalty(moveTile);
+                
+                // 禁止非步兵/非特种兵单位堆叠在敌方基地上（留出位置给占领单位）
+                if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO' && moveTile.isBase && moveTile.baseOwner !== this.playerId) {
+                    const nonCapturerOnBase = moveTile.units.filter(u => u.owner === this.playerId && u.type !== 'INFANTRY' && u.type !== 'COMMANDO').length;
+                    if (nonCapturerOnBase >= 1) {
+                        score -= 800;
+                    }
                 }
                 
                 actions.push({
@@ -2476,7 +2947,7 @@ class BeamSearchEngine {
      */
     generateCaptureActions(state, unit, unitTile) {
         const actions = [];
-        const movement = unit.stats?.movement || 2;
+        const movement = unit.movementLeft || unit.stats?.movement || 2;
         
         // 找可占领的城市/基地
         const capturableTiles = state.tiles.filter(tile => {
@@ -2487,28 +2958,51 @@ class BeamSearchEngine {
             return dist <= movement;
         });
         
+        // 统计敌方城市数以决策基地进攻是否明智
+        const enemyCityCount = state.tiles.filter(t => 
+            t.isCity && !t.isBase && t.owner === (1 - this.playerId)
+        ).length;
+        
         for (const tile of capturableTiles) {
             // 检查是否有敌军驻守
             const defenders = tile.units ? tile.units.filter(u => u.owner !== this.playerId) : [];
             
             let score = 0;
             
-            // 基地占领（胜利条件）
+            // 基地占领（胜利条件）—— 如果敌方还有很多城市，不应过早进攻基地
             if (tile.isBase && tile.baseOwner !== this.playerId) {
-                score = 10000; // 最高优先级
+                // 敌方城市越多，基地进攻价值越低（先扫清外围）
+                const baseScore = Math.max(2000, 10000 - enemyCityCount * 2500);
+                score = baseScore;
             } else if (tile.isCity) {
-                score = 500; // 城市收益
+                score = 1200; // 城市基础收益（从 500 大幅提升）
                 
-                // 未被占领的中立城市更有价值
+                // 战略中心优先：按类型加权（导弹/补给对全局战力影响大）
+                const earlyBoost = getNormalCityEarlyGameBoostFn(this.game.turn);
+                if (tile.cityType === 'metropolis') score += 700;  // 大都市 800金/回合
+                else if (tile.cityType === 'missile') score += 650; // 导弹基地（每回合伤害所有敌军）
+                else if (tile.cityType === 'supply') score += 650;  // 补给中心（每回合治疗所有友军）
+                else if (tile.cityType === 'industrial') score += 350; // 可招募坦克
+                else if (tile.cityType === 'airport') score += 350;    // 可招募飞机
+                else score += earlyBoost * 5; // 普通城镇早期经济价值高
+                
+                // 未被占领的中立城市
                 if (tile.owner === null) {
-                    score += 100;
+                    score += 200;
+                } else {
+                    // 敌方城市额外加分（抢占经济来源）
+                    score += 400;
+                }
+                
+                // 空城重赏（无守军 = 轻松占领 + 经济打击）
+                if (defenders.length === 0 && tile.owner !== null) {
+                    score += 600;
                 }
             }
             
-            // 有敌军则需要战斗
+            // 有敌军则需要战斗（步兵占领城市时降低惩罚，鼓励为夺城而战）
             if (defenders.length > 0) {
-                // 步兵对战斗单位占领风险高
-                score -= defenders.length * 200;
+                score -= defenders.length * 150;
             }
             
             actions.push({
@@ -2529,7 +3023,7 @@ class BeamSearchEngine {
      */
     generateMoveActions(state, unit, unitTile, strategicContext) {
         const actions = [];
-        const movement = unit.stats?.movement || 2;
+        const movement = unit.movementLeft || unit.stats?.movement || 2;
         const reachableTiles = this.getReachableTiles(state, unit, unitTile, movement);
         
         // 只生成战术意义的移动
@@ -2537,18 +3031,34 @@ class BeamSearchEngine {
             if (tile === unitTile) continue;
             if (tile.q === unitTile.q && tile.r === unitTile.r) continue;
             
-            // 基础分：鼓励移动而不是原地不动
-            let score = 10;
+            // 基础分：鼓励移动而不是原地不动（提高避免被剪枝）
+            let score = 30;
             
             // 根据战略模式评估移动价值
             switch (strategicContext.mode) {
                 case 'DEFEND':
-                    // 防守时向基地靠拢
+                    // 防守时向基地靠拢，同时关注附近威胁
                     const myBase = state.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
                     if (myBase) {
                         const oldDist = Utils.hexDistance(unitTile.q, unitTile.r, myBase.q, myBase.r);
                         const newDist = Utils.hexDistance(tile.q, tile.r, myBase.q, myBase.r);
-                        score += (oldDist - newDist) * 30;
+                        score += (oldDist - newDist) * 30;  // 靠近基地加分
+                        
+                        // 但也不要过度退后：如果有敌军在基地附近，靠近威胁也加分（鼓励拦截）
+                        try {
+                            const enemies = this.game.players[1 - this.playerId].units;
+                            for (const enemy of enemies) {
+                                const eTile = this.getUnitTile(enemy);
+                                if (!eTile) continue;
+                                const eDistToBase = Utils.hexDistance(eTile.q, eTile.r, myBase.q, myBase.r);
+                                if (eDistToBase <= 6) {
+                                    // 敌军距基地 ≤6 格 → 靠近敌军也加分（鼓励主动截击）
+                                    const oldDistToEnemy = Utils.hexDistance(unitTile.q, unitTile.r, eTile.q, eTile.r);
+                                    const newDistToEnemy = Utils.hexDistance(tile.q, tile.r, eTile.q, eTile.r);
+                                    score += (oldDistToEnemy - newDistToEnemy) * 15;
+                                }
+                            }
+                        } catch (e) {}
                     }
                     break;
                     
@@ -2584,8 +3094,8 @@ class BeamSearchEngine {
                     break;
             }
             
-            // 步兵靠近可占领目标加分
-            if (unit.type === 'INFANTRY') {
+            // 步兵/特种兵靠近可占领目标加分
+            if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') {
                 // 靠近中立/敌方城市加分
                 const capturableCities = state.tiles.filter(t => 
                     (t.isCity || t.isBase) && t.owner !== this.playerId
@@ -2601,11 +3111,65 @@ class BeamSearchEngine {
                     }
                 }
             }
+
+            // 隐匿特种兵：绕后暗杀逻辑
+            if (unit.type === 'COMMANDO' && unit._isHidden) {
+                // 寻找敌方脆弱单位（火炮、轻火炮、轰炸机、战斗机）作为绕后目标
+                const enemyUnits = this.game.players[1 - this.playerId].units.filter(u => 
+                    ['ARTILLERY', 'LIGHT_ARTILLERY', 'BOMBER', 'FIGHTER'].includes(u.type)
+                );
+                for (const enemy of enemyUnits) {
+                    const enemyTile = this.getUnitTile(enemy);
+                    if (!enemyTile) continue;
+                    const newDist = Utils.hexDistance(tile.q, tile.r, enemyTile.q, enemyTile.r);
+                    const oldDist = Utils.hexDistance(unitTile.q, unitTile.r, enemyTile.q, enemyTile.r);
+                    if (newDist < oldDist) {
+                        // 靠近脆皮目标加分（鼓励绕后）
+                        score += (oldDist - newDist) * 35;
+                        // 到达攻击范围（1格）大幅加分
+                        if (newDist <= 1) score += 80;
+                    }
+                }
+                // 森林/山地提供隐匿掩护，偏好穿越
+                if (tile.terrain === 'forest') score += 18;
+                if (tile.terrain === 'mountain') score += 12;
+                // 隐匿状态下80%减伤，不完全避免敌人密集区（可控风险换取渗透深度）
+                if (tile.units && tile.units.some(u => u.owner !== this.playerId)) {
+                    score -= 25; // 降低惩罚，不再完全避开
+                }
+                // 威胁密度感知放宽（隐匿状态减伤80%，可承受更多火力）
+                let nearbyEnemies = 0;
+                const allEnemies = this.game.players[1 - this.playerId].units;
+                for (const e of allEnemies) {
+                    const eTile = this.getUnitTile(e);
+                    if (eTile) {
+                        const d = Utils.hexDistance(tile.q, tile.r, eTile.q, eTile.r);
+                        if (d <= 3) nearbyEnemies++;
+                    }
+                }
+                if (nearbyEnemies >= 5) score -= 30; // 阈值从3提高到5，容忍更多敌人
+            }
             
             // 地形加成
             if (tile.terrain === 'mountain') score += 20;
             else if (tile.terrain === 'forest') score += 10;
             else if (tile.isCity && tile.owner === this.playerId) score += 15;
+            
+            // 补给线惩罚：避免远离己方城市
+            let supplyPenalty = this.getSupplyPenalty(tile);
+            // 隐匿特种兵减半补给惩罚（深入敌后渗透设计）
+            if (unit.type === 'COMMANDO' && unit._isHidden) {
+                supplyPenalty = Math.round(supplyPenalty * 0.5);
+            }
+            score += supplyPenalty;
+            
+            // 禁止非步兵/特种兵单位堆叠在敌方基地上（留出位置给占领单位）
+            if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO' && tile.isBase && tile.baseOwner !== this.playerId) {
+                const nonCapturerOnBase = tile.units.filter(u => u.owner === this.playerId && u.type !== 'INFANTRY' && u.type !== 'COMMANDO').length;
+                if (nonCapturerOnBase >= 1) {
+                    score -= 800;
+                }
+            }
             
             // 火炮/远程单位保持距离
             if (unit.type === 'ARTILLERY') {
@@ -2635,6 +3199,22 @@ class BeamSearchEngine {
         return actions.slice(0, 5); // 增加到5个选项
     }
     
+    // 计算地块补给惩罚分（鼓励AI不要深入敌后）
+    getSupplyPenalty(tile) {
+        const map = this.game.map;
+        if (!map || !tile || !CONFIG.SUPPLY) return 0;
+        const ownCities = map.tiles.filter(t => (t.isCity || t.isBase) && t.owner === this.playerId);
+        if (ownCities.length === 0) return -120;
+        let minDist = Infinity;
+        for (const city of ownCities) {
+            const dist = Utils.hexDistance(tile.q, tile.r, city.q, city.r);
+            if (dist < minDist) minDist = dist;
+        }
+        if (minDist <= CONFIG.SUPPLY.FULL_RANGE) return 0;
+        if (minDist <= CONFIG.SUPPLY.LOW_RANGE) return -35;
+        return -100;
+    }
+    
     /**
      * 生成招募动作
      */
@@ -2661,36 +3241,85 @@ class BeamSearchEngine {
             return tile.owner === this.playerId;
         });
         
-        // 单位成本表
+        // 动态兵种克制：统计敌方兵种构成
+        const enemyUnits = state.players[1 - this.playerId].units || [];
+        const enemyCounts = {};
+        enemyUnits.forEach(u => { enemyCounts[u.type] = (enemyCounts[u.type] || 0) + 1; });
+        const totalEnemy = Math.max(1, enemyUnits.length);
+        const enemyInfantryRatio = (enemyCounts.INFANTRY || 0) / totalEnemy;
+        const enemyArmorRatio = ((enemyCounts.TANK || 0) + (enemyCounts.HEAVY_TANK || 0)) / totalEnemy;
+        const enemyArtilleryRatio = ((enemyCounts.ARTILLERY || 0) + (enemyCounts.LIGHT_ARTILLERY || 0) + (enemyCounts.HOWITZER || 0)) / totalEnemy;
+        const enemyAirRatio = ((enemyCounts.FIGHTER || 0) + (enemyCounts.BOMBER || 0)) / totalEnemy;
+        
+        // 预计算所有敌方单位的位置，用于前线距离计算
+        const enemyUnitTiles = enemyUnits.map(u => this.findUnitTile(state, u)).filter(t => t != null);
+
+        // 单位成本表（从配置动态获取，避免写死导致模拟错误）
         const unitCosts = {
-            INFANTRY: 100,
-            TANK: 300,
-            HEAVY_TANK: 500,
-            ARTILLERY: 250,
-            FIGHTER: 400,
-            BOMBER: 600
+            INFANTRY: CONFIG.UNIT_TYPES.INFANTRY.cost,
+            COMMANDO: CONFIG.UNIT_TYPES.COMMANDO.cost,
+            TANK: CONFIG.UNIT_TYPES.TANK.cost,
+            HEAVY_TANK: CONFIG.UNIT_TYPES.HEAVY_TANK.cost,
+            ARTILLERY: CONFIG.UNIT_TYPES.ARTILLERY.cost,
+            LIGHT_ARTILLERY: CONFIG.UNIT_TYPES.LIGHT_ARTILLERY.cost,
+            HOWITZER: CONFIG.UNIT_TYPES.HOWITZER.cost,
+            FIGHTER: CONFIG.UNIT_TYPES.FIGHTER.cost,
+            BOMBER: CONFIG.UNIT_TYPES.BOMBER.cost,
+            SUPPLY_TRUCK: CONFIG.UNIT_TYPES.SUPPLY_TRUCK.cost
         };
+        if (this.game && this.game.gameMode === 'naval') {
+            Object.assign(unitCosts, {
+                DESTROYER: CONFIG.UNIT_TYPES.DESTROYER.cost,
+                CRUISER: CONFIG.UNIT_TYPES.CRUISER.cost,
+                BATTLESHIP: CONFIG.UNIT_TYPES.BATTLESHIP.cost,
+                CARRIER: CONFIG.UNIT_TYPES.CARRIER.cost
+            });
+        }
         
         // 根据战略模式确定招募优先级
         const priorities = strategicContext.productionPriority || {
             INFANTRY: 1.0,
+            COMMANDO: 0.4,
             TANK: 0.8,
             HEAVY_TANK: 1.0,
             ARTILLERY: 0.6,
+            LIGHT_ARTILLERY: 0.5,
+            HOWITZER: 0.5,
             FIGHTER: 0.4,
-            BOMBER: 0.6
+            BOMBER: 0.6,
+            SUPPLY_TRUCK: 0.5
         };
         
         for (const tile of recruitTiles) {
             for (const [unitType, cost] of Object.entries(unitCosts)) {
                 if (gold < cost) continue;
+                
+                // 城市类型限制检查
+                let allowedUnits = ['INFANTRY', 'ARTILLERY', 'HOWITZER'];
+                if (tile.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[tile.cityType]) {
+                    allowedUnits = CONFIG.CITY_CONFIG[tile.cityType].options;
+                } else if (tile.isBase) {
+                    allowedUnits = ['INFANTRY', 'COMMANDO', 'TANK', 'HEAVY_TANK', 'ARTILLERY', 'LIGHT_ARTILLERY', 'HOWITZER', 'FIGHTER', 'BOMBER', 'SUPPLY_TRUCK'];
+                    if (this.game && this.game.gameMode === 'naval') {
+                        allowedUnits.push('DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER');
+                    }
+                }
+                if (!allowedUnits.includes(unitType)) continue;
 
-                // 火炮招募上限检查（使用 state 中当前部队计数，避免超招）
+                // 反坦克炮招募上限检查
                 if (unitType === 'ARTILLERY') {
                     try {
-                        const artilleryLimit = (CONFIG.AI && CONFIG.AI.ARTILLERY_RECRUIT_LIMIT) || 8;
+                        const artilleryLimit = (CONFIG.AI && CONFIG.AI.ARTILLERY_RECRUIT_LIMIT) || 6;
                         const currentArtillery = (player.units || []).filter(u => u.type === 'ARTILLERY').length;
-                        if (currentArtillery >= artilleryLimit) continue; // 达到上限，不再生成火炮招募动作
+                        if (currentArtillery >= artilleryLimit) continue;
+                    } catch (e) {}
+                }
+                // 轻型火炮招募上限检查
+                if (unitType === 'LIGHT_ARTILLERY') {
+                    try {
+                        const lightArtLimit = (CONFIG.AI && CONFIG.AI.LIGHT_ARTILLERY_RECRUIT_LIMIT) || 4;
+                        const currentLightArt = (player.units || []).filter(u => u.type === 'LIGHT_ARTILLERY').length;
+                        if (currentLightArt >= lightArtLimit) continue;
                     } catch (e) {}
                 }
 
@@ -2705,6 +3334,50 @@ class BeamSearchEngine {
                 // 基础分：优先级权重（缩放）
                 score += (priorities[unitType] || 0.5) * 70;
 
+                // 【兵种动态克制】
+                // 1. 如果敌方步兵成群 (比例>40%)，轰炸机通过大范围溅射有奇效
+                if (unitType === 'BOMBER' && enemyInfantryRatio > 0.4) score += 60;
+                
+                // 2. 如果敌方重装甲/坦克偏多 (比例>40%)，火炮免反击消耗的作用变大
+                if (unitType === 'ARTILLERY' && enemyArmorRatio > 0.4) {
+                    score += 50; 
+                    // 但如果敌方同时有大量空军，火炮太危险，抵消加分
+                    if (enemyAirRatio > 0.3) score -= 40;
+                }
+                
+                // 3. 如果敌方空军很多，需要压迫和反制，可以出高移速战斗机防守或加速推装甲
+                if (unitType === 'FIGHTER' && enemyAirRatio > 0.3) score += 40;
+                if (unitType === 'HEAVY_TANK' && enemyAirRatio > 0.3) score += 30; // 靠血量抗炸
+
+                // 【前线距离与闲置经济管理】
+                // 计算当前城市到最近敌人的距离（前线距离计算）
+                let distToFront = 10;
+                for (const et of enemyUnitTiles) {
+                    const d = Utils.hexDistance(tile.q, tile.r, et.q, et.r);
+                    if (d < distToFront) distToFront = d;
+                }
+
+                // 距离前线较远（大于4格）时的经济管理
+                if (distToFront > 4) {
+                    if (['INFANTRY', 'ARTILLERY'].includes(unitType)) {
+                        const isDefending = strategicContext.mode === 'DEFEND';
+                        if (strategicContext.mode !== 'EXPAND') {
+                            score -= isDefending ? 20 : 80;
+                        }
+                    } else if (['BOMBER', 'FIGHTER'].includes(unitType)) {
+                        if (gold >= 800) score += 90;
+                    } else if (['HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unitType)) {
+                        if (gold >= 800) score += 40;
+                    }
+                } else if (distToFront <= 3) {
+                    if (['INFANTRY', 'TANK', 'ARTILLERY', 'SUPPLY_TRUCK'].includes(unitType)) {
+                        score += 60;
+                    }
+                    if (['BOMBER'].includes(unitType)) {
+                        score -= 30;
+                    }
+                }
+
                 // 若基地被占或有敌军在基地内，优先在基地周围1格城市/基地招募步兵与防守单位
                 if (urgentDefense) {
                     try {
@@ -2712,12 +3385,10 @@ class BeamSearchEngine {
                         if (myBase) {
                             const distToBase = Utils.hexDistance(tile.q, tile.r, myBase.q, myBase.r);
                             if (distToBase <= 4) {
-                                // 大幅提高该位置的招募评分，鼓励在基地周边招募
                                 score += 500;
-                                // 优先招募步兵用于清城
                                 if (unitType === 'INFANTRY') score += 200;
-                                // 轻微提高火炮权重用于防守
                                 if (unitType === 'ARTILLERY') score += 120;
+                                if (unitType === 'SUPPLY_TRUCK') score += 150; // 补给车在基地防御时价值极高
                             }
                         }
                     } catch (e) {}
@@ -2729,14 +3400,42 @@ class BeamSearchEngine {
 
                 // 战略需求（调整）
                 if (strategicContext.mode === 'DEFEND') {
-                    if (['TANK', 'HEAVY_TANK'].includes(unitType)) score += 40;
+                    if (['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unitType)) score += 40;
                     if (unitType === 'ARTILLERY') score += 60; // 防守时火炮增加权重
+                    if (unitType === 'HOWITZER') score += 80; // 远程溅射防守极强
                 } else if (strategicContext.mode === 'ATTACK_CITY') {
                     if (unitType === 'INFANTRY') score += 40;
                     if (unitType === 'TANK') score += 20;
+                    if (unitType === 'HOWITZER') score += 50; // 攻城时远程压制敌军守军
                 } else if (strategicContext.mode === 'PRESSURE') {
                     if (unitType === 'TANK') score += 30;
                     if (unitType === 'BOMBER') score += 50;
+                    if (unitType === 'HOWITZER') score += 40; // 压制敌军阵线
+                } else if (strategicContext.mode === 'EXPAND') {
+                    // 开局扩展阶段，极其需要且唯一要求造步兵抢中立城市
+                    if (unitType === 'INFANTRY') {
+                        score += 150; 
+                    } else if (['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unitType)) {
+                        score -= 50; // 打压造死贵占不了城的坦克
+                    }
+                }
+                
+                // 天气影响招募策略
+                const weather = this.game.currentWeather;
+                if (weather === 'storm') {
+                    if (['FIGHTER', 'BOMBER'].includes(unitType)) score -= 300;
+                    if (unitType === 'INFANTRY') score += 40;
+                    if (unitType === 'COMMANDO') score += 80; // 风暴免疫移动惩罚，高机动优势
+                    if (['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unitType)) score += 20;
+                } else if (weather === 'rain') {
+                    if (['FIGHTER', 'BOMBER'].includes(unitType)) score -= 40;
+                    if (['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unitType)) score -= 20;
+                    if (unitType === 'COMMANDO') score += 50; // 降雨免疫移动惩罚
+                } else if (weather === 'fog') {
+                    if (['ARTILLERY', 'LIGHT_ARTILLERY', 'BOMBER'].includes(unitType)) score -= 50;
+                    if (unitType === 'HOWITZER') score -= 200; // 浓雾射程上限1 < 最小射程2，完全无法攻击
+                    if (unitType === 'INFANTRY') score += 60;
+                    if (unitType === 'COMMANDO') score += 40; // 浓雾掩护隐匿行动
                 }
 
                 actions.push({
@@ -2778,10 +3477,12 @@ class BeamSearchEngine {
                 const moveCost = this.getMoveCost(neighbor, unit);
                 if (moveCost > remaining) continue;
                 
-                // 检查是否被占用
+                // 检查是否被占用（敌方 → 不可通过；我方满员 → 不可堆叠）
                 if (neighbor.units && neighbor.units.length > 0) {
                     const hasEnemy = neighbor.units.some(u => u.owner !== this.playerId);
                     if (hasEnemy) continue;
+                    // 我方已达栈上限3 → 无权再进入
+                    if (neighbor.units.length >= 3) continue;
                 }
                 
                 visited.add(key);
@@ -2814,7 +3515,7 @@ class BeamSearchEngine {
      * 获取移动成本
      */
     getMoveCost(tile, unit) {
-        if (tile.terrain === 'water' && !['FIGHTER', 'BOMBER'].includes(unit.type)) {
+        if (tile.terrain === 'water' && !['FIGHTER', 'BOMBER', 'DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(unit.type) && !unit._canEnterWater) {
             return Infinity;
         }
         if (tile.terrain === 'mountain') return 2;
@@ -2872,6 +3573,20 @@ class TaskSystem {
         this.playerId = playerId;
         this.tasks = [];
         this.combatCalc = new CombatCalculator(game);
+        this.lockedUnitsForBase = new Set(); // 基地紧急防御锁定
+    }
+    
+        // 城市战略价值防御加成（提升普通/工业/机场权重，防止AI轻视城市防务）
+    getCityDefenseBonus(city) {
+        if (!city || !city.isCity) return 0;
+        if (city.isBase) return 800;
+        if (city.cityType === 'metropolis') return 550;
+        if (city.cityType === 'missile') return 500;
+        if (city.cityType === 'supply') return 500;
+        if (city.cityType === 'industrial') return 280; // 提升：控制产能+收入，失守影响大
+        if (city.cityType === 'airport') return 280;     // 提升：控制空军招募+收入
+        if (city.cityType === 'port') return 280;        // 港口：海军招募+收入
+        return 250; // 普通城镇：收入+士气+补给链，失守雪球效应严重
     }
 
     // 允许 TaskSystem 访问 AdvancedAI 的记忆方法（若注入了 ai）
@@ -2883,32 +3598,40 @@ class TaskSystem {
     }
     
     // 生成任务列表
-    generateTasks(influenceMap, evaluator) {
+    generateTasks(influenceMap, evaluator, mode = '') {
         this.tasks = [];
+        const isDefend = (mode === 'DEFEND');
+        this.strategicMode = mode; // 存储当前战略模式供子任务使用
         
-        // 0. 紧急防守任务（最高优先级） - 先生成防守任务以便锁定驻守单位，避免随后被撤退任务捕获
+        // 0. 紧急防守任务（最高优先级）
         this.generateEmergencyDefenseTasks(influenceMap);
 
         // 1. 残血单位撤退任务（保存战力）
         this.generateRetreatTasks(influenceMap);
         
-        // 2. 己方城市防守任务（新增）
+        // 2. 己方城市防守任务
         this.generateCityDefenseTasks(influenceMap);
         
-        // 3. 基地进攻任务（游戏目标）
-        this.generateBaseAttackTasks(influenceMap);
+        // 3. 基地进攻任务 — DEFEND模式下严格禁止，专注消灭家门口威胁
+        if (!isDefend) {
+            this.generateBaseAttackTasks(influenceMap);
+        }
         
-        // 4. 高价值消灭任务
-        this.generateEliminationTasks(influenceMap);
+        // 4. 高价值消灭任务 — DEFEND模式下提升敌方威胁单位优先级
+        this.generateEliminationTasks(influenceMap, isDefend);
         
-        // 5. 城市占领任务（敌方城市优先于中立）
+        // 5. 城市占领任务
         this.generateCaptureTasks(influenceMap);
         
-        // 6. 战术推进任务
-        this.generateAdvanceTasks(influenceMap);
+        // 6. 战术推进任务 — DEFEND模式下禁用，不应推进而应回防
+        if (!isDefend) {
+            this.generateAdvanceTasks(influenceMap);
+        }
         
-        // 7. 经济扩张任务
-        this.generateExpansionTasks(influenceMap);
+        // 7. 经济扩张任务 — DEFEND模式下禁用
+        if (!isDefend) {
+            this.generateExpansionTasks(influenceMap);
+        }
         
         // 8. 步兵占领保护任务
         this.generateProtectionTasks(influenceMap);
@@ -3016,14 +3739,14 @@ class TaskSystem {
                 ) : null;
 
                 // 平滑城市被占优先级，避免碾压全局任务
-                const baseCityDefend = 1500;
-                const progressFactor = 10; // 原来是 20
-                const maxProgressBonus = 300;
+                const baseCityDefend = 1650; // ↑1500→1650
+                const progressFactor = 12; // ↑10→12
+                const maxProgressBonus = 360; // ↑300→360
                 const progressBonus = Math.min((city.captureProgress || 0) * progressFactor, maxProgressBonus);
 
                 this.tasks.push({
                     type: 'DEFEND_CITY',
-                    priority: baseCityDefend + progressBonus,  // 平滑增长
+                    priority: baseCityDefend + progressBonus + this.getCityDefenseBonus(city),
                     target: city,
                     enemyUnit: capturingInfantry,
                     requiredUnits: 3,
@@ -3035,17 +3758,17 @@ class TaskSystem {
             // ====== 紧急：附近出现敌军（按权重评估优先级） ======
             if (nearbyEnemies.length > 0) {
                 const closest = nearbyEnemies.sort((a, b) => a.dist - b.dist || b.weight - a.weight)[0];
-                const baseBlockCapture = 1100; // 略微降低基础值
+                const baseBlockCapture = 1250; // ↑1100→1250
                 const rawUrgency = Math.max(0, (5 - closest.dist));
-                const urgency = Math.min(rawUrgency * 80 * closest.weight, 450);
+                const urgency = Math.min(rawUrgency * 80 * closest.weight, 500); // ↑450→500
 
                 // 离我方基地越近优先级越高
                 const distToMyBase = this.getDistanceToMyBase(city);
-                const proximityBonus = Math.max(0, 8 - distToMyBase) * 40; // 每靠近一格+40，最多8格有效
+                const proximityBonus = Math.max(0, 8 - distToMyBase) * 50; // ↑40→50
 
                 this.tasks.push({
                     type: 'DEFEND_CITY',
-                    priority: baseBlockCapture + urgency + proximityBonus,
+                    priority: baseBlockCapture + urgency + proximityBonus + this.getCityDefenseBonus(city),
                     target: city,
                     enemyUnit: closest.enemy,
                     enemyTile: closest.tile,
@@ -3053,40 +3776,77 @@ class TaskSystem {
                     unitTypes: ['TANK', 'HEAVY_TANK', 'FIGHTER', 'BOMBER'],
                     reason: `附近敌军威胁(距离${closest.dist}, 类型=${closest.enemy.type})`
                 });
+
+                // 【新增】对临近城市的敌军（尤其是步兵/突击队）主动出击剿灭
+                // 距离≤2格或敌军为步兵/突击队时，生成消灭任务而非仅守城
+                const closeEnemiesForElimination = nearbyEnemies.filter(n =>
+                    n.dist <= 2 || n.enemy.type === 'INFANTRY' || n.enemy.type === 'COMMANDO'
+                );
+                for (const nearEnemy of closeEnemiesForElimination.slice(0, 3)) {
+                    const elimUrgency = Math.max(0, (4 - nearEnemy.dist)) * 90;
+                    const infBonus = (nearEnemy.enemy.type === 'INFANTRY' || nearEnemy.enemy.type === 'COMMANDO') ? 200 : 0;
+                    const elimPriority = 1750 + elimUrgency + infBonus + this.getCityDefenseBonus(city) * 0.4;
+                    this.tasks.push({
+                        type: 'ELIMINATE_ENEMY',
+                        priority: elimPriority,
+                        target: nearEnemy.tile,
+                        enemyUnit: nearEnemy.enemy,
+                        requiredUnits: nearEnemy.dist <= 1 ? 2 : 1,
+                        unitTypes: ['TANK', 'HEAVY_TANK', 'FIGHTER', 'BOMBER', 'ARTILLERY', 'LIGHT_ARTILLERY'],
+                        reason: `主动剿灭！敌军${nearEnemy.enemy.type}距城市${nearEnemy.dist}格`
+                    });
+                }
             }
             
-            // 城市正在被攻击 - 紧急支援
+            // 城市正在被攻击 - 紧急支援 + 主动剿灭敌军
             if (isUnderAttack && !isBeingCaptured) {
                 this.tasks.push({
                     type: 'DEFEND_CITY',
-                    priority: 1750,  // 高优先级
+                    priority: 2000 + this.getCityDefenseBonus(city), // ↑1850→2000
                     target: city,
                     requiredUnits: 3,
                     unitTypes: ['TANK', 'HEAVY_TANK', 'ARTILLERY', 'FIGHTER', 'BOMBER']
                 });
+                // 【新增】对城市格上的每个敌军生成消灭任务，激励前线单位进攻
+                const enemiesOnCity = city.units ? city.units.filter(u => u.owner !== this.playerId) : [];
+                for (const enemyOnCity of enemiesOnCity.slice(0, 3)) {
+                    const wt = AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemyOnCity.type] || 1;
+                    // 步兵/突击队在城格上威胁最大（正在占领），最高优先剿灭
+                    const isInfantry = enemyOnCity.type === 'INFANTRY' || enemyOnCity.type === 'COMMANDO';
+                    const elimPriority = 2500 + Math.round(100 * wt) + (isInfantry ? 300 : 0) + this.getCityDefenseBonus(city) * 0.3;
+                    this.tasks.push({
+                        type: 'ELIMINATE_ENEMY',
+                        priority: elimPriority,
+                        target: city,
+                        enemyUnit: enemyOnCity,
+                        requiredUnits: 2,
+                        unitTypes: ['TANK', 'HEAVY_TANK', 'ARTILLERY', 'FIGHTER', 'BOMBER', 'LIGHT_ARTILLERY'],
+                        reason: `剿灭城格敌军${enemyOnCity.type}，守护城市`
+                    });
+                }
             }
             // 城市受到较大威胁
-            else if (threat.enemy > 30) {
+            else if (threat.enemy > 20) { // 降低阈值 30→20，更早预警
                 const threatLevel = threat.enemy / Math.max(threat.my, 1);
                 
                 // 城市威胁大但无防守 - 派遣防守
-                if (!hasDefender && threatLevel > 1.5) {
+                if (!hasDefender && threatLevel > 1.3) { // 降低阈值 1.5→1.3
                     this.tasks.push({
                         type: 'GARRISON_CITY',
-                        priority: 1500 + threatLevel * 200,
+                        priority: 1600 + threatLevel * 220, // ↑1500→1600, ↑200→220
                         target: city,
                         requiredUnits: 1,
                         unitTypes: ['TANK', 'INFANTRY', 'ARTILLERY']
                     });
                 }
                 // 城市有一定威胁 - 增援
-                else if (threatLevel > 1.2) {
+                else if (threatLevel > 1.0) { // 降低阈值 1.2→1.0
                     this.tasks.push({
                         type: 'REINFORCE_CITY',
-                        priority: 1000 + threatLevel * 120,
+                        priority: 1100 + threatLevel * 140, // ↑1000→1100, ↑120→140
                         target: city,
                         requiredUnits: 1,
-                        unitTypes: ['TANK', 'HEAVY_TANK']
+                        unitTypes: ['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK']
                     });
                 }
             }
@@ -3094,7 +3854,7 @@ class TaskSystem {
             else if (Array.isArray(nearbyEnemies) && nearbyEnemies.some(n => n.enemy && n.enemy.type !== 'INFANTRY') && !hasDefender) {
                 this.tasks.push({
                     type: 'GARRISON_CITY',
-                    priority: 900,
+                    priority: 1000, // ↑900→1000
                     target: city,
                     requiredUnits: 1,
                     unitTypes: ['TANK', 'INFANTRY']
@@ -3117,14 +3877,14 @@ class TaskSystem {
                 });
 
                 const friendlyThreshold = 2; // 期望附近至少有2个友军
-                const threatPresent = (nearbyEnemyCount > 0) || (threat && threat.enemy > 20);
+                const threatPresent = (nearbyEnemyCount > 0) || (threat && threat.enemy > 15); // ↓阈值 20→15
 
                 if (nearbyFriendlyCount < friendlyThreshold && threatPresent) {
                     // 避免重复推送同一目标的驻防任务
                     const exists = this.tasks.some(t => t.target && t.target.q === city.q && t.target.r === city.r && ['GARRISON_CITY','DEFEND_CITY','REINFORCE_CITY'].includes(t.type));
                     if (!exists) {
                         const deficit = Math.max(1, friendlyThreshold - nearbyFriendlyCount);
-                        const priority = 1000 + (20 - nearbyFriendlyCount) * 40 + (threat ? Math.min(300, Math.floor(threat.enemy)) : 0);
+                        const priority = 1100 + (20 - nearbyFriendlyCount) * 50 + (threat ? Math.min(350, Math.floor(threat.enemy)) : 0); // ↑1000→1100, ↑40→50, ↑300→350
                         this.tasks.push({
                             type: 'GARRISON_CITY',
                             priority: priority,
@@ -3138,6 +3898,82 @@ class TaskSystem {
             } catch (e) {
                 // 忽略错误，保证不阻塞任务生成
             }
+            
+            // ====== 【核心修复】进攻/施压模式下：防敌军步兵/突击队渗透偷城 ======
+            // 扩大探测范围 + 提升优先级，确保守城优先于攻城
+            if (!hasDefender && this.strategicMode &&
+                (this.strategicMode === 'PRESSURE' || this.strategicMode === 'ATTACK_CITY')) {
+                let infiltrationThreat = false;
+                let closestInfiltrator = null;
+                let closestInfiltratorDist = Infinity;
+                
+                for (const enemy of enemies) {
+                    if (enemy.type !== 'INFANTRY' && enemy.type !== 'COMMANDO') continue;
+                    const enemyTile = this.getUnitTile(enemy);
+                    if (!enemyTile) continue;
+                    const dist = Utils.hexDistance(city.q, city.r, enemyTile.q, enemyTile.r);
+                    // 探测范围：移速*2 + 2（约8-10格），更早发现渗透威胁（含隐匿突击队，因其仍可占领）
+                    const detectRange = (enemy.stats.movement || 3) * 2 + 2;
+                    if (dist <= detectRange && dist < closestInfiltratorDist) {
+                        infiltrationThreat = true;
+                        closestInfiltratorDist = dist;
+                        closestInfiltrator = enemy;
+                    }
+                }
+                
+                if (infiltrationThreat && closestInfiltrator) {
+                    // 距离威胁等级：步兵越近越紧急
+                    const distUrgency = Math.max(0, 10 - closestInfiltratorDist) * 160;
+                    // 城市价值加成
+                    const cityValue = this.getCityDefenseBonus(city);
+                    // 距己方基地近的城市丢失后威胁更大
+                    const distToBase = this.getDistanceToMyBase(city);
+                    const baseProximity = Math.max(0, 6 - distToBase) * 45;
+                    // 防守优先加成（由战略层 cityDefenseNeeded 触发）
+                    const defenseBoost = (this.ai && this.ai._cityDefenseBoost) ? this.ai._cityDefenseBoost : 0;
+                    
+                    let taskPriority = 1900 + distUrgency + Math.floor(cityValue * 0.55) + baseProximity + defenseBoost;
+                    let taskType = closestInfiltratorDist <= 3 ? 'DEFEND_CITY' : 'GARRISON_CITY';
+                    
+                    this.tasks.push({
+                        type: taskType,
+                        priority: taskPriority,
+                        target: city,
+                        enemyUnit: closestInfiltrator,
+                        requiredUnits: closestInfiltratorDist <= 4 ? 2 : 1,
+                        unitTypes: ['TANK', 'INFANTRY', 'HEAVY_TANK'],
+                        reason: `防渗透：敌军${closestInfiltrator.type}距${closestInfiltratorDist}格逼近`
+                    });
+                }
+            }
+            // ====== 【强制驻防】所有城市至少需要2个步兵驻守（即使在进攻/施压/激进推进模式下也强制） ======
+            try {
+                const infantryOnCity = city.units
+                    ? city.units.filter(u => u.type === 'INFANTRY' && u.owner === this.playerId).length
+                    : 0;
+                if (infantryOnCity < 2) {
+                    const deficit = 2 - infantryOnCity;
+                    const garrisonUrgency = infantryOnCity === 0 ? 1950 : 1800;
+                    const distToBase = this.getDistanceToMyBase(city);
+                    const basePriorityBonus = Math.max(0, 4 - distToBase) * 40;
+                    const priority = garrisonUrgency + deficit * 30 + basePriorityBonus + this.getCityDefenseBonus(city) * 0.3;
+                    const exists = this.tasks.some(t =>
+                        t.target && t.target.q === city.q && t.target.r === city.r &&
+                        (t.type === 'GARRISON_CITY' || t.type === 'GARRISON_BASE') &&
+                        t.unitTypes && t.unitTypes.length === 1 && t.unitTypes[0] === 'INFANTRY'
+                    );
+                    if (!exists) {
+                        this.tasks.push({
+                            type: 'GARRISON_CITY',
+                            priority: priority,
+                            target: city,
+                            requiredUnits: deficit,
+                            unitTypes: ['INFANTRY'],
+                            reason: `强制步兵驻防(${infantryOnCity}/2，进攻也不能丢城)`
+                        });
+                    }
+                }
+            } catch (e) {}
             } catch (err) {
                 console.error('generateCityDefenseTasks error for city', city && `${city.q},${city.r}`, err);
             }
@@ -3233,15 +4069,108 @@ class TaskSystem {
         });
     }
     
-    // 紧急防守任务
+    // 紧急防守任务（基地 + 所有受威胁/被占领的己方城市）
     generateEmergencyDefenseTasks(influenceMap) {
         const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+        const enemyUnits = this.game.players[1 - this.playerId].units;
+
+        // ========== 城市紧急防御（非基地）—— 回防被占领/被攻击的城市 ==========
+        const threatenedCities = this.game.map.tiles.filter(t =>
+            t.isCity && !t.isBase &&
+            t.owner === this.playerId &&
+            (
+                (t.capturingPlayer !== undefined && t.capturingPlayer !== null && t.capturingPlayer !== this.playerId) ||
+                (t.units && t.units.some(u => u.owner !== this.playerId))
+            )
+        );
+
+        for (const city of threatenedCities) {
+            const isBeingCaptured = city.capturingPlayer !== undefined && city.capturingPlayer !== null && city.capturingPlayer !== this.playerId;
+            const enemyOnCity = city.units ? city.units.filter(u => u.owner !== this.playerId) : [];
+            const capturingInfantry = isBeingCaptured ? enemyOnCity.find(u => u.type === 'INFANTRY') : null;
+
+            // 城市被占领：最高紧急度，回防该城市
+            if (isBeingCaptured) {
+                this.tasks.push({
+                    type: 'DEFEND_CITY',
+                    priority: 2400 + (city.captureProgress || 0) * 15 + this.getCityDefenseBonus(city),
+                    target: city,
+                    enemyUnit: capturingInfantry || enemyOnCity[0] || null,
+                    requiredUnits: 3,
+                    unitTypes: ['TANK', 'HEAVY_TANK', 'FIGHTER', 'BOMBER', 'ARTILLERY', 'INFANTRY'],
+                    reason: `紧急回防！城市${city.q},${city.r}正在被占领(进度${city.captureProgress || 0})`
+                });
+            }
+
+            // 生成针对城市上敌军的清除任务（更高优先级驱逐）
+            for (const enemy of enemyOnCity) {
+                const wt = AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemy.type] || 1;
+                this.tasks.push({
+                    type: 'EMERGENCY_DEFEND',
+                    priority: 2200 + Math.round(100 * wt) + this.getCityDefenseBonus(city) * 0.5,
+                    target: city,
+                    enemyUnit: enemy,
+                    requiredUnits: 2,
+                    unitTypes: ['TANK', 'HEAVY_TANK', 'ARTILLERY', 'FIGHTER'],
+                    reason: `清除占据我方城市${city.q},${city.r}的敌军${enemy.type}`
+                });
+            }
+        }
+
+        // ========== 进攻模式下：未设防城市遭步兵/突击队渗透预警 ==========
+        if (this.strategicMode && (this.strategicMode === 'PRESSURE' || this.strategicMode === 'ATTACK_CITY')) {
+            const undefendedCities = this.game.map.tiles.filter(t =>
+                t.isCity && !t.isBase &&
+                t.owner === this.playerId &&
+                // 未被占领、没有敌军在上面、没有己方守军
+                (!t.capturingPlayer || t.capturingPlayer === this.playerId) &&
+                (!t.units || !t.units.some(u => u.owner !== this.playerId)) &&
+                (!t.units || !t.units.some(u => u.owner === this.playerId))
+            );
+            
+            for (const city of undefendedCities) {
+                let bestInfiltrator = null;
+                let bestInfiltratorDist = Infinity;
+                
+                for (const enemy of enemyUnits) {
+                    if (enemy.type !== 'INFANTRY' && enemy.type !== 'COMMANDO') continue;
+                    const enemyTile = this.getUnitTile(enemy);
+                    if (!enemyTile) continue;
+                    const dist = Utils.hexDistance(city.q, city.r, enemyTile.q, enemyTile.r);
+                    // 扩大探测范围：步兵在3回合行军范围内的威胁（移速*2+3，约9-11格，含隐匿突击队）
+                    const detectRange = (enemy.stats.movement || 3) * 2 + 3;
+                    if (dist <= detectRange && dist < bestInfiltratorDist) {
+                        bestInfiltratorDist = dist;
+                        bestInfiltrator = enemy;
+                    }
+                }
+                
+                if (bestInfiltrator) {
+                    const distUrgency = Math.max(0, 10 - bestInfiltratorDist) * 150;
+                    const cityValue = this.getCityDefenseBonus(city);
+                    const distToBase = this.getDistanceToMyBase(city);
+                    const baseProximity = Math.max(0, 10 - distToBase) * 50;
+                    // 防守优先加成（由战略层 cityDefenseNeeded 触发）
+                    const defenseBoost = (this.ai && this.ai._cityDefenseBoost) ? this.ai._cityDefenseBoost : 0;
+                    
+                    this.tasks.push({
+                        type: 'EMERGENCY_DEFEND',
+                        priority: 2100 + distUrgency + Math.floor(cityValue * 0.5) + baseProximity + defenseBoost,
+                        target: city,
+                        enemyUnit: bestInfiltrator,
+                        requiredUnits: bestInfiltratorDist <= 4 ? 3 : 2,
+                        unitTypes: ['TANK', 'HEAVY_TANK', 'INFANTRY', 'ARTILLERY'],
+                        reason: `预警！敌军${bestInfiltrator.type}距${bestInfiltratorDist}格逼近城市${city.q},${city.r}`
+                    });
+                }
+            }
+        }
+
+        // ========== 基地紧急防御 ==========
         if (!myBase) return;
         
         // 检查基地周围的敌方威胁
-        const enemyUnits = this.game.players[1 - this.playerId].units;
         let baseThreats = [];
-        
         enemyUnits.forEach(enemy => {
             const tile = this.getUnitTile(enemy);
             if (!tile) return;
@@ -3249,8 +4178,9 @@ class TaskSystem {
             const dist = Utils.hexDistance(tile.q, tile.r, myBase.q, myBase.r);
             const threatRange = enemy.stats.movement + (enemy.stats.range || 1);
 
-            // 放宽检测半径：在原有 threatRange 基础上增加缓冲，以便更早触发驻守
-            const detectRadius = Math.max(threatRange + 4, 5); // 至少 5 格的检测范围
+            // 仅检测真正能威胁基地的敌军：2回合内可达或已在攻击范围内
+            const detectRadius = Math.min(threatRange + 1, 6);
+            if (dist > detectRadius && !(enemy.type === 'BOMBER' && dist <= threatRange + 3)) return;
 
             if (dist <= detectRadius) {
                 const wt = AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemy.type] || 1;
@@ -3278,7 +4208,7 @@ class TaskSystem {
                     target: highThreats[0].tile,
                     enemyUnit: highThreats[0].unit,
                     requiredUnits: Math.min(3, highThreats.length + 1),
-                    unitTypes: ['TANK', 'HEAVY_TANK', 'FIGHTER', 'BOMBER', 'ARTILLERY']
+                    unitTypes: ['TANK', 'HEAVY_TANK', 'FIGHTER', 'BOMBER', 'ARTILLERY', 'SUPPLY_TRUCK']
                 });
             }
 
@@ -3290,13 +4220,15 @@ class TaskSystem {
                     target: threat.tile,
                     enemyUnit: threat.unit,
                     requiredUnits: 2,
-                    unitTypes: ['TANK', 'HEAVY_TANK', 'ARTILLERY']
+                    unitTypes: ['TANK', 'HEAVY_TANK', 'ARTILLERY', 'SUPPLY_TRUCK']
                 });
             });
         }
         
-        // 基地需要步兵驻守：如果没有守军并且附近有敌军，则触发驻防
-        const baseHasInfantry = myBase.units && myBase.units.some(u => u.type === 'INFANTRY' && u.owner === this.playerId);
+        // 基地需要2个步兵驻守：计数当前步兵，缺编即触发驻防
+        const baseInfantryCount = myBase.units
+            ? myBase.units.filter(u => u.type === 'INFANTRY' && u.owner === this.playerId).length
+            : 0;
         // 附加条件：即使 baseThreats 为空，但若有敌军在固定半径内（例如6格）也应触发驻守
         let nearbyEnemyClose = false;
         try {
@@ -3310,47 +4242,50 @@ class TaskSystem {
             nearbyEnemyClose = false;
         }
 
-        if (!baseHasInfantry && (baseThreats.length > 0 || nearbyEnemyClose)) {
+        if (baseInfantryCount < 2 && (baseThreats.length > 0 || nearbyEnemyClose)) {
+            const deficit = 2 - baseInfantryCount;
             this.tasks.push({
                 type: 'GARRISON_BASE',
-                priority: 1800,
+                priority: 1800 + deficit * 50,
                 target: myBase,
-                requiredUnits: 1,
-                unitTypes: ['INFANTRY']
+                requiredUnits: deficit,
+                unitTypes: ['INFANTRY'],
+                reason: `基地步兵驻防(${baseInfantryCount}/2步兵)`
             });
         }
 
-        // 为基地附近的高威胁目标强制调用炮兵/轰炸机进行消灭并标记为需要驻守（直到威胁清除）
-        try {
-            if (baseThreats.length > 0) {
-                const myUnits = this.game.players[this.playerId].units || [];
-                baseThreats.slice(0, 2).forEach(threat => {
-                    const targetTile = threat.tile;
-                    const candidates = myUnits.filter(u => ['ARTILLERY','BOMBER'].includes(u.type) && u.movementLeft > 0);
-                    let assigned = 0;
-                    for (const u of candidates) {
-                        const uTile = this.getUnitTile(u);
-                        if (!uTile) continue;
-                        if (this.combatCalc.canReachAndAttack(u, uTile, targetTile)) {
-                            this.tasks.push({
-                                type: 'ELIMINATE_ENEMY',
-                                priority: 1800 + threat.threatLevel + (u.type === 'BOMBER' ? 120 : 60),
-                                target: targetTile,
-                                enemyUnit: threat.unit,
-                                requiredUnits: 1,
-                                unitTypes: ['ARTILLERY','BOMBER'],
-                                forceHold: true
-                            });
-                            try { this.lockedUnitsForBase.add(this.getUnitId(u)); } catch (e) {}
-                            assigned++;
+            // 为基地附近的真实威胁目标调用炮兵/轰炸机进行消灭
+            // 不再使用 forceHold 锁定——单位应在消除紧迫威胁后恢复自由行动
+            try {
+                if (baseThreats.length > 0) {
+                    const myUnits = this.game.players[this.playerId].units || [];
+                    baseThreats.filter(t => t.distance <= 4).slice(0, 2).forEach(threat => {
+                        const targetTile = threat.tile;
+                        const candidates = myUnits.filter(u => ['ARTILLERY','BOMBER'].includes(u.type) && u.movementLeft > 0);
+                        let assigned = 0;
+                        for (const u of candidates) {
+                            const uTile = this.getUnitTile(u);
+                            if (!uTile) continue;
+                            if (this.combatCalc.canReachAndAttack(u, uTile, targetTile)) {
+                                this.tasks.push({
+                                    type: 'ELIMINATE_ENEMY',
+                                    priority: 1800 + threat.threatLevel + (u.type === 'BOMBER' ? 120 : 60),
+                                    target: targetTile,
+                                    enemyUnit: threat.unit,
+                                    requiredUnits: 1,
+                                    unitTypes: ['ARTILLERY','BOMBER'],
+                                    forceHold: false   // 不再锁定：消灭威胁后单位回归正常行动
+                                });
+                                assigned++;
+                            }
+                            if (assigned >= 2) break;
                         }
-                        if (assigned >= 2) break;
-                    }
-                });
-            } else {
-                this.lockedUnitsForBase.clear();
-            }
-        } catch (e) {}
+                    });
+                }
+            } catch (e) {}
+            
+            // 每回合重新评估，旧的锁定全部清除，由本回合任务决定
+            this.lockedUnitsForBase.clear();
 
             // 若基地被占领或基地内存在敌军，强制附近火炮/轰炸机攻击基地内敌军并锁定直到清除
             try {
@@ -3429,22 +4364,31 @@ class TaskSystem {
         });
         
         // 【改进】根据敌方实力调整基地攻击优先级
-        let basePriority = 1600;
-        let capturePriority = 1400;
+        // 占领（步兵）默认优先级高于清除守军（坦克/火炮），确保步兵先到达基地附近
+        let basePriority = 1500;
+        let capturePriority = 1650;
         
-        // 根据敌方剩余城市数量调整基地攻击优先级：城市越多，直接攻基地的价值越低
-        if (enemyCities > 0) {
-            const penaltyPerCity = 500; // 每个敌方城市降低的优先级
-            const maxPenalty = 1500;     // 最大惩罚上限，避免完全不攻
-            const totalPenalty = Math.min(maxPenalty, enemyCities * penaltyPerCity);
+        // 敌方城市数 → 严格禁止仓促进攻基地，必须逐城推进
+        if (enemyCities >= 6) {
+            return; // 6+城：绝对禁止攻基地，必须先蚕食外围
+        } else if (enemyCities >= 4) {
+            if (forceRatio < 4.0) return; // 4-5城：需要4倍兵力碾压才考虑
+            basePriority -= 2000;
+            capturePriority -= 2000;
+        } else if (enemyCities >= 2) {
+            const penaltyPerCity = 900;
+            const totalPenalty = enemyCities * penaltyPerCity;
             basePriority -= totalPenalty;
             capturePriority -= totalPenalty;
-            if (enemyIsStrong) {
-                console.log(`  敌方强度/城市多 (单位:${enemyUnits.length}, 金钱:${economyInfo.enemyMoney}, 城市:${enemyCities})，降低直接攻基地优先级 ${totalPenalty}`);
-            } else {
-                console.log(`  敌方城市数量(${enemyCities})使直接攻基地优先级降低 ${totalPenalty}`);
-            }
+            if (forceRatio < 2.2) basePriority -= 600;
+            console.log(`  敌方还有${enemyCities}座城市未攻陷，基地进攻优先级降低${totalPenalty}，先扫清外围`);
+        } else if (enemyCities === 1) {
+            basePriority -= 500;
+            capturePriority -= 500;
         }
+        
+        // 降低后优先级低于阈值则完全放弃基地任务
+        if (basePriority < 200 && capturePriority < 200) return;
         
         // 如果我方有巨大优势，提高基地攻击优先级
         if (forceRatio > 2.0 && economyInfo.incomeRatio > 1.5) {
@@ -3468,31 +4412,31 @@ class TaskSystem {
                     priority: basePriority,
                     target: enemyBase,
                     requiredUnits: 3,
-                    unitTypes: ['HEAVY_TANK', 'TANK', 'BOMBER', 'ARTILLERY']
+                    unitTypes: ['HEAVY_TANK', 'TANK', 'BOMBER', 'ARTILLERY', 'SUPPLY_TRUCK']
                 });
             }
             
-            // 派步兵占领
+            // 派步兵/特种兵占领
             this.tasks.push({
                 type: 'CAPTURE_BASE',
                 priority: capturePriority + (canAttackBase ? 300 : 0),
                 target: enemyBase,
                 requiredUnits: 2,
-                unitTypes: ['INFANTRY']
+                unitTypes: ['INFANTRY', 'COMMANDO']
             });
         }
     }
     
-    // 消灭敌军任务 - 更激进的攻击策略
-    generateEliminationTasks(influenceMap) {
+    // 消灭敌军任务 — isDefend=true 时大幅提升基地附近敌军的优先级
+    generateEliminationTasks(influenceMap, isDefend = false) {
         const enemies = this.game.players[1 - this.playerId].units;
         const myUnits = this.game.players[this.playerId].units;
+        const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
         
         // 【新增】评估敌方实力，决定是否优先消灭敌军
         const enemy = this.game.players[1 - this.playerId];
         const player = this.game.players[this.playerId];
         const economyInfo = this.strategicLayer.evaluateEconomy(player, enemy);
-        const forceRatio = this.strategicLayer.calculateForceRatio(player, enemy);
         
         // 敌方强大时，消灭敌军优先级提高
         const enemyIsStrong = economyInfo.enemyMoney > 500 || 
@@ -3511,6 +4455,8 @@ class TaskSystem {
             if (enemy.type === 'BOMBER') value *= 2.0;
             if (enemy.type === 'HEAVY_TANK') value *= 1.5;
             if (enemy.type === 'ARTILLERY') value *= 1.8;  // 火炮威胁大，优先消灭
+            if (enemy.type === 'HOWITZER') value *= 2.1;  // 榴弹炮远程溅射威胁极大
+            if (enemy.type === 'SUPPLY_TRUCK') value *= 1.3;  // 补给车是支援核心
             if (enemy.type === 'FIGHTER') value *= 1.3;
             
             // 低血量加成（容易击杀）- 提高奖励
@@ -3628,6 +4574,33 @@ class TaskSystem {
                 });
             }
         });
+
+        // 【DEFEND模式专属】为所有敌军额外生成一份按离基地距离加权的消除任务
+        // 确保即使某些敌军积分稍低，只要靠近我方基地就会被优先清除
+        if (isDefend && myBase) {
+            for (const enemy of enemies) {
+                const enemyTile = this.getUnitTile(enemy);
+                if (!enemyTile) continue;
+                const distToBase = Utils.hexDistance(enemyTile.q, enemyTile.r, myBase.q, myBase.r);
+                if (distToBase <= 8) {
+                    const proximityUrgency = Math.max(0, 800 - distToBase * 100); // 越近越紧急
+                    const alreadyHasTask = this.tasks.some(t => t.type === 'ELIMINATE_ENEMY' && t.target === enemyTile);
+                    if (!alreadyHasTask) {
+                        const hpPercent = enemy.currentHealth / enemy.stats.health;
+                        const required = Math.max(2, Math.ceil(enemy.currentHealth / (hpPercent < 0.5 ? 5 : 8)));
+                        this.tasks.push({
+                            type: 'ELIMINATE_ENEMY',
+                            priority: 950 + proximityUrgency,
+                            target: enemyTile,
+                            enemyUnit: enemy,
+                            requiredUnits: required,
+                            unitTypes: ['ANY'],
+                            reason: `【防御优先】清除距基地${distToBase}格的${enemy.type}威胁`
+                        });
+                    }
+                }
+            }
+        }
     }
     
     // 占领城市任务
@@ -3664,12 +4637,14 @@ class TaskSystem {
             
             // 【修改】安全城市可要求2个步兵
                 // 离我方基地越近，优先级越高
-                const proximityBonusNeutral = Math.max(0, 8 - distToMyBase) * 30;
+                const proximityBonusNeutral = Math.max(0, 8 - distToMyBase) * 35;
+                const strategicBonus = (city.cityType === 'missile' || city.cityType === 'supply') ? 300
+                    : (city.cityType === 'metropolis') ? 250 : (city.cityType === 'industrial' || city.cityType === 'airport') ? 100 : getNormalCityEarlyGameBoostFn(this.game.turn);
                 this.tasks.push({
                     type: 'CAPTURE_NEUTRAL',
-                    priority: 700 + (isSafe ? 150 : 0) - distToMyBase * 10 + proximityBonusNeutral,
+                    priority: 800 + strategicBonus + (isSafe ? 200 : 0) - distToMyBase * 8 + proximityBonusNeutral,
                     target: city,
-                    requiredUnits: isSafe ? 2 : 2,  // 安全城市2个，其他1个
+                    requiredUnits: isSafe ? 2 : 2,
                     unitTypes: ['INFANTRY'],
                     isSafe: isSafe  // 记录是否安全
                 });
@@ -3708,18 +4683,25 @@ class TaskSystem {
             const isNearby = distToMyBase < 8;
             const isStrategic = distToEnemyBase < 5; // 靠近敌方基地的城市更重要
             const isEmpty = !city.units || city.units.length === 0;
-            
-            // 先清除守军 - 最高优先级
+
+            // 战略中心奖励（导弹/补给/大都市影响全局战力）
+            let strategicTypeBonus = 0;
+            if (city.cityType === 'missile' || city.cityType === 'supply') strategicTypeBonus = 400;
+            else if (city.cityType === 'metropolis') strategicTypeBonus = 350;
+            else if (city.cityType === 'industrial' || city.cityType === 'airport') strategicTypeBonus = 150;
+            else strategicTypeBonus = Math.round(getNormalCityEarlyGameBoostFn(this.game.turn) * 1.5); // 普通城镇早期收入剪刀差更大
+
+            // 先清除守军 - 最高优先级（夺城战优先级大幅提升）
             if (!isEmpty) {
                 let bonus = 0;
-                if (isRecentChange && wasMyCity) bonus += 600; // 强烈优先回夺
+                if (isRecentChange && wasMyCity) bonus += 800; // 强烈优先回夺
                 this.tasks.push({
                     type: 'ATTACK_CITY',
-                    priority: 1350 + (hasAdvantage ? 600 : 0) + (isNearby ? 400 : 0) + (isStrategic ? 400 : 0) + bonus,
+                    priority: 1800 + (hasAdvantage ? 700 : 0) + (isNearby ? 500 : 0) + (isStrategic ? 500 : 0) + strategicTypeBonus + bonus,
                     target: city,
-                    requiredUnits: 2,
+                    requiredUnits: 3,
                     unitTypes: ['TANK', 'HEAVY_TANK', 'ARTILLERY', 'BOMBER', 'FIGHTER'],
-                    reason: isRecentChange && wasMyCity ? '易主城市：优先清除守军并回夺' : undefined
+                    reason: isRecentChange && wasMyCity ? '易主城市：优先清除守军并回夺' : `清除${city.cityType || '城市'}守军后占领`
                 });
             }
             
@@ -3738,27 +4720,27 @@ class TaskSystem {
                 }
                 
                 // 有步兵可以到达时，大幅提高优先级
-                    const reachBonus = closestInfantryDist <= 3 ? 500 : (closestInfantryDist <= 5 ? 300 : 0);
+                    const reachBonus = closestInfantryDist <= 3 ? 800 : (closestInfantryDist <= 5 ? 500 : (closestInfantryDist <= 7 ? 200 : 0));
 
-                const proximityBonusEnemy = Math.max(0, 10 - distToMyBase) * 35; // 更强的靠近加成（最多10格有效）
+                const proximityBonusEnemy = Math.max(0, 10 - distToMyBase) * 40; // 更强的靠近加成
                 let captureBonus = 0;
-                if (isRecentChange && wasMyCity) captureBonus += 500; // 优先占回空城
+                if (isRecentChange && wasMyCity) captureBonus += 600; // 优先占回空城
                 this.tasks.push({
                     type: 'CAPTURE_ENEMY_CITY',
-                    priority: 1600 + (hasAdvantage ? 600 : 0) + (isNearby ? 400 : 0) + (isStrategic ? 400 : 0) + reachBonus + proximityBonusEnemy + captureBonus,
+                    priority: 2000 + (hasAdvantage ? 600 : 0) + (isNearby ? 400 : 0) + (isStrategic ? 400 : 0) + strategicTypeBonus + reachBonus + proximityBonusEnemy + captureBonus,
                     target: city,
                     requiredUnits: 2,
                     unitTypes: ['INFANTRY'],
                     reason: isRecentChange && wasMyCity ? `易主空城：优先回夺` : `占领敌方空城(经济打击)`
                 });
             } else {
-                // 有守军时优先级较低
-                const proximityBonusEnemy2 = Math.max(0, 10 - distToMyBase) * 25;
+                // 有守军时也分配步兵占领任务（但优先级低于战斗清除任务）
+                const proximityBonusEnemy2 = Math.max(0, 10 - distToMyBase) * 30;
                 let recaptureBonus = 0;
-                if (isRecentChange && wasMyCity) recaptureBonus += 500;
+                if (isRecentChange && wasMyCity) recaptureBonus += 600;
                 this.tasks.push({
                     type: 'CAPTURE_ENEMY_CITY',
-                    priority: 1000 + (hasAdvantage ? 600 : 0) + (isNearby ? 400 : 0) + (isStrategic ? 400 : 0) + proximityBonusEnemy2 + recaptureBonus,
+                    priority: 1300 + (hasAdvantage ? 700 : 0) + (isNearby ? 500 : 0) + (isStrategic ? 500 : 0) + strategicTypeBonus + proximityBonusEnemy2 + recaptureBonus,
                     target: city,
                     requiredUnits: 2,
                     unitTypes: ['INFANTRY']
@@ -3775,7 +4757,7 @@ class TaskSystem {
         
         // 在争夺区域建立前进阵地
         const contestedAreas = this.game.map.tiles.filter(tile => {
-            if (tile.terrain === 'water') return false;
+            if (tile.terrain === 'water' && this.game.gameMode !== 'naval') return false;
             const contest = influenceMap.getContestLevel(tile);
             return contest > 0.3 && contest < 0.8;
         });
@@ -3794,7 +4776,7 @@ class TaskSystem {
                 priority: 400,
                 target: advanceTarget,
                 requiredUnits: 2,
-                unitTypes: ['TANK', 'HEAVY_TANK', 'INFANTRY']
+                unitTypes: ['TANK', 'HEAVY_TANK', 'INFANTRY', 'SUPPLY_TRUCK']
             });
         }
     }
@@ -3942,7 +4924,7 @@ class TaskSystem {
                         target: pos,
                         protectedTile: captureTile,
                         requiredUnits: 1,
-                        unitTypes: ['HEAVY_TANK', 'TANK', 'ARTILLERY', 'FIGHTER'],
+                        unitTypes: ['HEAVY_TANK', 'TANK', 'ARTILLERY', 'FIGHTER', 'SUPPLY_TRUCK'],
                         reason: nearbyEnemyThreat > 0 ? 
                             `紧急保护(敌军威胁${nearbyEnemyThreat})` : 
                             `保护占领进度${Math.round(progressRatio * 100)}%`
@@ -4069,7 +5051,7 @@ class RecruitmentAdvisor {
         const contestedTiles = [];
         
         this.game.map.tiles.forEach(tile => {
-            if (tile.terrain === 'water') return;
+            if (tile.terrain === 'water' && this.game.gameMode !== 'naval') return;
             const contest = influenceMap.getContestLevel(tile);
             if (contest > 0.3) {
                 contestedTiles.push(tile);
@@ -4128,6 +5110,7 @@ class RecruitmentAdvisor {
                 case 'TANK': forces.tank++; break;
                 case 'HEAVY_TANK': forces.heavyTank++; break;
                 case 'ARTILLERY': forces.artillery++; break;
+                case 'LIGHT_ARTILLERY': forces.artillery++; break;
                 case 'FIGHTER': forces.fighter++; break;
                 case 'BOMBER': forces.bomber++; break;
             }
@@ -4151,7 +5134,11 @@ class RecruitmentAdvisor {
         let myIncome = 0;
         this.game.map.tiles.forEach(tile => {
             if (tile.owner === this.playerId) {
-                if (tile.isBase) myIncome += CONFIG.INCOME.BASE;
+                // 敌军占领的城市/基地不提供收入
+                if (tile.units && tile.units.length > 0 && tile.units[0].owner !== this.playerId) return;
+                if ((tile.isCity || tile.isBase) && tile.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[tile.cityType]) {
+                    myIncome += CONFIG.CITY_CONFIG[tile.cityType].income;
+                } else if (tile.isBase) myIncome += CONFIG.INCOME.BASE;
                 else if (tile.isCity) myIncome += CONFIG.INCOME.CITY;
                 else myIncome += tile.income || 0;
             }
@@ -4289,8 +5276,15 @@ class RecruitmentAdvisor {
         }
         
         // 存钱（如果金钱不足以招募有价值的单位）
-        if (money < 500) {
+        // 【改进】劣势方不再死守500金门槛，有钱就花
+        const saveThreshold = situation.stance === 'critical' ? 100 : (situation.stance === 'disadvantage' ? 200 : 500);
+        if (money < saveThreshold) {
             return null; // 不招募，存钱
+        }
+        
+        // 劣势方兜底：哪怕钱不多也出步兵
+        if (situation.stance === 'critical' || situation.stance === 'disadvantage') {
+            return { type: 'INFANTRY', priority: 55 + recentChangeBoost, reason: '劣势方紧急补充' };
         }
         
         return null;
@@ -4299,10 +5293,32 @@ class RecruitmentAdvisor {
 
 // ========== 7. 强力AI玩家（整合所有系统）==========
 class AdvancedAI {
-    constructor(game, playerId, difficulty = 'hard') {
+    constructor(game, playerId, difficulty = 'hard', personality = 'ECONOMY_EMPIRE') {
         this.game = game;
         this.playerId = playerId;
         this.difficulty = difficulty;
+
+        // 人格系统：决定天赋升级路径和招募偏好
+        this.personality = personality;
+        let persona = CONFIG.AI_PERSONALITIES[personality];
+        if (persona) {
+            console.log(`  [人格] ${persona.name}: ${persona.desc}`);
+        }
+        
+        // 海战模式：覆盖人格的天赋优先级和招募偏好（海军至上）
+        if (game && game.gameMode === 'naval' && persona) {
+            persona = { ...persona }; // 浅拷贝避免修改原始配置
+            persona.talentPriority = ['navy', ...persona.talentPriority.filter(t => t !== 'navy')];
+            if (persona.recruitBias) {
+                persona.recruitBias = { ...persona.recruitBias };
+                persona.recruitBias.DESTROYER = Math.max(persona.recruitBias.DESTROYER || 1.0, 2.5);
+                persona.recruitBias.CRUISER = Math.max(persona.recruitBias.CRUISER || 0.8, 2.0);
+                persona.recruitBias.BATTLESHIP = Math.max(persona.recruitBias.BATTLESHIP || 1.0, 2.5);
+                persona.recruitBias.CARRIER = Math.max(persona.recruitBias.CARRIER || 0.8, 2.0);
+            }
+            console.log(`  [海战-人格] ${persona.name} 天赋优先级重排: ${persona.talentPriority.join('→')}, 海军招募偏好大幅提升`);
+        }
+        this._persona = persona; // 缓存人格（含海战覆盖）
         
         // ========== V3.0 新架构：三层决策系统 ==========
         // 战略层：决定整体策略
@@ -4353,17 +5369,31 @@ class AdvancedAI {
         // key: unitId -> Set of "q,r" visited this turn (初始包含起始格)
         this.unitVisitedThisTurn = new Map();
 
-        // 被锁定用于基地防守的单位集合（在基地周边威胁消除前不能撤退）
-        this.lockedUnitsForBase = new Set(); // 存储 unitId
-
         // 记录城市归属变化（用于识别易主城市）
         this.previousCityOwners = new Map(); // key: "q,r" -> owner
         this.cityOwnerChangedTime = new Map(); // key: "q,r" -> turnNumber when changed
         this.cityOwnerPreviousOwner = new Map(); // key: "q,r" -> previous owner id
         // 可调窗口：若城市在最近N回合内易主，视为“易主城市”
         this.config.recentOwnerChangeWindow = 3;
+
+        // 攒钱计数器：打破"攒几回合→一次花光"循环
+        this._consecutiveNoSpendTurns = 0;
+
+        // 贷款相关
+        this._loanPlan = null;       // { target, shoppingList, borrowedAmount, perTurnRepay, turnTaken }
+        this._loanAggressionTurns = 0; // 贷款后进攻窗口剩余回合数（0=未激活）
+        this._prevPowerRatio = 1;    // 上回合实力比（用于检测局势恶化）
+        this._prevIncomeGap = 0;     // 上回合收入差（敌-我）
+        this._worseningTurns = 0;    // 连续恶化回合数
         
+        // 城市防守优先加成（进攻模式下 cityDefenseNeeded 时临时提升守城任务优先度）
+        this._cityDefenseBoost = 0;
+
         console.log(`[AdvancedAI V3.0] 初始化完成 - 玩家${playerId}, 难度${difficulty}`);
+    }
+    
+    getPersona() {
+        return this._persona || CONFIG.AI_PERSONALITIES[this.personality];
     }
     
     /**
@@ -4397,8 +5427,9 @@ class AdvancedAI {
         const unitId = this.getUnitId(unit);
         const memory = this.unitTaskMemory.get(unitId);
         if (!memory) return null;
-        // 检查记忆是否过期（最多保留两回合）
-        const maxTurnsToKeep = 2;
+        // CAPTURE_CITY 任务记忆保持5回合（步兵走得慢，需要更长记忆防乱跑）
+        // 其他任务保持2回合
+        const maxTurnsToKeep = memory.taskType === 'CAPTURE_CITY' ? 5 : 2;
         if (typeof memory.assignedTurn === 'number' && (this.game.turnNumber - memory.assignedTurn) >= maxTurnsToKeep) {
             this.unitTaskMemory.delete(unitId);
             return null;
@@ -4422,11 +5453,8 @@ class AdvancedAI {
                 this.unitTaskMemory.delete(unitId);
                 return null;
             }
-            // 如果目标城市被敌方占领（我方曾占有但被夺走），也移除记忆
-            if (targetTile.isCity && targetTile.owner !== null && targetTile.owner !== this.playerId) {
-                this.unitTaskMemory.delete(unitId);
-                return null;
-            }
+            // 中立城市被敌方先占领了 → 不删除记忆，继续前往争夺（避免步兵折返浪费）
+            // （原逻辑在此处删除记忆导致步兵反复换目标）
         }
         
         return { ...memory, targetTile };
@@ -4481,6 +5509,33 @@ class AdvancedAI {
     
     // ========== AI回合执行（重构后） ==========
 
+    // 尝试购买将领
+    tryPromoteGeneral() {
+        const player = this.game.players[this.playerId];
+        if (player.hasGeneral || player.money < player.generalCost) return;
+        
+        // 只有中后期（钱多、单位多）且优先重型坦克或坦克
+        // AI 攒钱晋升的逻辑比较宽松：如果能晋升，筛选最前线的最贵兵种
+        const candidates = player.units.filter(u => u.type !== 'INFANTRY');
+        if (candidates.length === 0) return;
+        
+        // 找到战斗力最高、或等级最高的，强烈倾向于重甲单位
+        candidates.sort((a, b) => {
+            const scoreA = a.stats.cost + (a.level * 200) + (a.type === 'HEAVY_TANK' ? 500 : (a.type === 'ARTILLERY' ? 300 : 0));
+            const scoreB = b.stats.cost + (b.level * 200) + (b.type === 'HEAVY_TANK' ? 500 : (b.type === 'ARTILLERY' ? 300 : 0));
+            return scoreB - scoreA;
+        });
+        
+        const bestUnit = candidates[0];
+        // 把预算限制放宽一些，鼓励晋升精锐单位
+        if (bestUnit.stats.cost >= 200 || player.money > player.generalCost * 1.2 || bestUnit.level > 0) {
+            console.log(`[AI 将领] ${player.name} 决定晋升 ${bestUnit.type} 为将领，花费 ${player.generalCost}`);
+            if (player.promoteToGeneral(bestUnit)) {
+                this.game.ui.showMessage(`敌方 ${bestUnit.stats.name} 晋升为将领！`, 'danger');
+            }
+        }
+    }
+
     // 更新城市归属变化记录
     updateCityOwnerChanges() {
         const tiles = this.game.map.tiles;
@@ -4506,10 +5561,442 @@ class AdvancedAI {
             }
         }
     }
+    // 贷款评估与执行（智能版：战斗评估 + 目标选取 + 兵力规划）
+    // ========================= 智能贷款时机 =========================
+    // 触发条件分5级，越紧急借越多。贷款=士气恢复工具+翻盘手段+机会投资
+    tryTakeLoan(strategicContext) {
+        const player = this.game.players[this.playerId];
+        if (!player || player.hasUsedLoan || player.activeLoan) return;
+
+        // ---- 预处理：收入、实力、局势数据 ----
+        let myIncome = 0, enemyIncome = 0;
+        this.game.map.tiles.forEach(tile => {
+            let inc = 0;
+            if (tile.isCity || tile.isBase) {
+                if (tile.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[tile.cityType]) inc = CONFIG.CITY_CONFIG[tile.cityType].income;
+                else if (tile.isBase) inc = CONFIG.INCOME.BASE;
+                else inc = CONFIG.INCOME.CITY;
+            } else inc = tile.income || 0;
+            if (tile.units && tile.units.length > 0) {
+                if (tile.owner === this.playerId && tile.units[0].owner !== this.playerId) return;
+                if (tile.owner === 1 - this.playerId && tile.units[0].owner !== 1 - this.playerId) return;
+            }
+            if (tile.owner === this.playerId) myIncome += inc;
+            else if (tile.owner === 1 - this.playerId) enemyIncome += inc;
+        });
+
+        const myForces = this.recruitmentAdvisor.countForces(player);
+        const enemyForces = this.recruitmentAdvisor.countForces(this.game.players[1 - this.playerId]);
+        const situation = this.recruitmentAdvisor.analyzeSituation(myForces, enemyForces, [], this.influenceMap);
+        const incomeGap = enemyIncome - myIncome;
+        const powerRatio = myForces.totalValue / Math.max(1, enemyForces.totalValue);
+        const morale = player.morale;
+
+        // ---- 检测局势恶化趋势 ----
+        if (powerRatio < this._prevPowerRatio || incomeGap > this._prevIncomeGap) {
+            this._worseningTurns++;
+        } else if (powerRatio > this._prevPowerRatio * 1.05 && incomeGap < this._prevIncomeGap * 0.9) {
+            this._worseningTurns = Math.max(0, this._worseningTurns - 1);
+        }
+
+        // ---- 触发条件分级判定 ----
+        let triggerPriority = 0; // 0=不触发, 1=紧急, 2=高优, 3=机会, 4=预防
+
+        // --- P1 紧急：士气崩溃（-60以下进入崩溃区间）---
+        if (morale <= -60) {
+            triggerPriority = 1;
+        }
+
+        // --- P1 紧急：基地已失守 ---
+        if (triggerPriority === 0) {
+            const homeBaseLost = this.game.map.tiles.some(t =>
+                t.isBase && t.baseOwner === this.playerId && t.owner !== this.playerId);
+            if (homeBaseLost) triggerPriority = 1;
+        }
+
+        // --- P1 紧急：实力碾压（我军不到敌军35%）---
+        if (triggerPriority === 0 && powerRatio < 0.35) {
+            triggerPriority = 1;
+        }
+
+        // --- P2 高优：士气低迷（≤-30，动摇区间，借款直接拉到60提振）---
+        if (triggerPriority === 0 && morale <= -30) {
+            triggerPriority = 2;
+        }
+
+        // --- P2 高优：士气低沉+经济劣势 ---
+        if (triggerPriority === 0 && morale <= 0 && incomeGap >= 500) {
+            triggerPriority = 2;
+        }
+
+        // --- P2 高优：连续恶化2回合以上 ---
+        if (triggerPriority === 0 && this._worseningTurns >= 2) {
+            triggerPriority = 2;
+        }
+
+        // --- P2 高优：基地受威胁（敌军逼近家门口）---
+        if (triggerPriority === 0) {
+            const ownBaseTile = this.game.map.tiles.find(t =>
+                t.isBase && t.baseOwner === this.playerId && t.owner === this.playerId);
+            if (ownBaseTile) {
+                const enemiesNearBase = this.game.players[1 - this.playerId].units.some(eu => {
+                    const et = this.getUnitTile(eu);
+                    return et && Utils.hexDistance(ownBaseTile.q, ownBaseTile.r, et.q, et.r) <= 3;
+                });
+                if (enemiesNearBase) triggerPriority = 2;
+            }
+        }
+
+        // --- P2 高优：士气正在快速下滑（本回合降幅≥15）---
+        if (triggerPriority === 0) {
+            const moraleHistory = player.moraleHistory || [];
+            const lastDrop = moraleHistory.length >= 1 ? moraleHistory[moraleHistory.length - 1] : 0;
+            if (lastDrop <= -15 && morale <= 10) triggerPriority = 2;
+        }
+
+        // --- P3 机会：复仇窗口（将军阵亡，士气大跌+复仇buff）---
+        if (triggerPriority === 0) {
+            if (player.vengeanceTurns > 0 && morale <= 0) triggerPriority = 3;
+        }
+
+        // --- P3 机会：敌军财政空虚+我方有好目标 ---
+        if (triggerPriority === 0) {
+            const enemy = this.game.players[1 - this.playerId];
+            if (enemy.money < 800 && player.money < 1200) {
+                const target = this.findBestOffensiveTarget();
+                if (target) triggerPriority = 3;
+            }
+        }
+
+        // --- P3 机会：天赋科技显著落后 ---
+        if (triggerPriority === 0) {
+            const myTalentSum = Object.values(player.talents || {}).reduce((s, v) => s + (v || 0), 0);
+            const enemyTalentSum = Object.values((this.game.players[1 - this.playerId]).talents || {}).reduce((s, v) => s + (v || 0), 0);
+            if (enemyTalentSum - myTalentSum >= 4) triggerPriority = 3;
+        }
+
+        // --- P4 预防：士气正向但持续下滑（预防性借款，在跌入负值前拉回）---
+        if (triggerPriority === 0 && morale > 0 && morale <= 40) {
+            const moraleHistory = player.moraleHistory || [];
+            const recent = moraleHistory.slice(-3);
+            const decliners = recent.filter(d => d < -5).length;
+            if (decliners >= 2 && incomeGap > 0) triggerPriority = 4;
+        }
+
+        // --- P4 预防：中期均势微劣（主动投资打破僵局）---
+        if (triggerPriority === 0 && this.game.turnNumber >= 8 && this.game.turnNumber <= 16) {
+            if (powerRatio >= 0.65 && powerRatio <= 0.85 && incomeGap >= 400) {
+                triggerPriority = 4;
+            }
+        }
+
+        if (triggerPriority === 0) {
+            this._prevPowerRatio = powerRatio;
+            this._prevIncomeGap = incomeGap;
+            return;
+        }
+
+        // ---- 确定借款等级和比例 ----
+        const tier = player.getLoanTier(myIncome, enemyIncome);
+        const effRate = player.getEffectiveLoanRate(tier);
+
+        // 紧急程度→借款比例
+        const ratioByPriority = { 1: 1.0, 2: 0.85, 3: 0.65, 4: 0.45 };
+        let loanRatio = ratioByPriority[triggerPriority] || 0.7;
+
+        // 士气极低时额外加码借满（翻盘需要最大化投入）
+        if (morale <= -30) loanRatio = Math.max(loanRatio, 0.9);
+
+        // 前6回合不借款：扩张阶段资源应投入中立城市争夺
+        if (this.game.turnNumber <= 6) {
+            this._prevPowerRatio = powerRatio;
+            this._prevIncomeGap = incomeGap;
+            return;
+        }
+
+        // ---- 找进攻目标 ----
+        const offensiveTarget = this.findBestOffensiveTarget();
+        if (!offensiveTarget) {
+            this._prevPowerRatio = powerRatio;
+            this._prevIncomeGap = incomeGap;
+            return;
+        }
+
+        // ---- 评估守军 ----
+        const enemyUnits = this.game.players[1 - this.playerId].units;
+        const defendersNear = [];
+        for (const eu of enemyUnits) {
+            const et = this.getUnitTile(eu);
+            if (!et) continue;
+            const d = Utils.hexDistance(offensiveTarget.q, offensiveTarget.r, et.q, et.r);
+            if (d <= 2) defendersNear.push({ unit: eu, tile: et, dist: d });
+        }
+        const defenderPower = defendersNear.reduce((s, d) => s + d.unit.stats.attack * (d.unit.currentHealth / d.unit.stats.health) * (d.dist <= 1 ? 1 : 0.5), 0);
+
+        // ---- 计算前线兵力 ----
+        const myUnits = player.units;
+        let myFrontlinePower = 0;
+        for (const mu of myUnits) {
+            const mt = this.getUnitTile(mu);
+            if (!mt) continue;
+            const d = Utils.hexDistance(offensiveTarget.q, offensiveTarget.r, mt.q, mt.r);
+            if (d <= 4) myFrontlinePower += mu.stats.attack * (mu.currentHealth / mu.stats.health) * (1 - d * 0.2);
+        }
+
+        const powerGap = Math.max(0, defenderPower * 1.3 - myFrontlinePower);
+        const targetSpend = Math.round(tier.maxLoan * loanRatio);
+
+        // 士气恢复型借款：即使无进攻缺口也借（借钱→士气60→阻止溃败）
+        const isMoraleRecovery = morale <= -30 && powerGap < defenderPower * 0.2;
+        if (isMoraleRecovery) {
+            // 最小借款额度（够买2-3个步兵做防御姿态提升士气即可）
+            const minLoan = Math.min(targetSpend, CONFIG.LOAN.STEP * 2);
+            if (minLoan >= CONFIG.LOAN.STEP) {
+                const err = player.takeLoan(minLoan, myIncome, enemyIncome);
+                if (err) return;
+                this._loanPlan = { target: offensiveTarget, shoppingList: [{ type: 'INFANTRY', cost: 150, power: 6, count: Math.floor(minLoan / 150), reason: '士气恢复' }], borrowedAmount: minLoan, perTurnRepay: Math.ceil(minLoan * (1 + effRate) / CONFIG.LOAN.REPAY_PERIOD), turnTaken: this.game.turnNumber };
+                this._loanAggressionTurns = 2;
+                console.log(`[AI 士气救援] ${player.name} 借款 ${minLoan} 金 → 士气${morale}→${CONFIG.LOAN.MORALE_BOOST}，止损恢复`);
+                this.game._addEvent(this.game.turnNumber, `${player.name} 发行战争债券(${minLoan}金)，士气从${morale}回升至${CONFIG.LOAN.MORALE_BOOST}`, this.playerId === 0 ? 'red' : 'blue', 'loan');
+                this._prevPowerRatio = powerRatio;
+                this._prevIncomeGap = incomeGap;
+                return;
+            }
+        }
+
+        if (powerGap <= 0 && !isMoraleRecovery) {
+            this._prevPowerRatio = powerRatio;
+            this._prevIncomeGap = incomeGap;
+            return;
+        }
+
+        // ---- 制定采购清单 ----
+        const defenderTypes = {};
+        for (const d of defendersNear) {
+            defenderTypes[d.unit.type] = (defenderTypes[d.unit.type] || 0) + 1;
+        }
+        const hasArmor = (defenderTypes.TANK || 0) + (defenderTypes.HEAVY_TANK || 0) > 0;
+        const hasAir = (defenderTypes.FIGHTER || 0) + (defenderTypes.BOMBER || 0) > 0;
+        const hasInfantry = (defenderTypes.INFANTRY || 0) > 1;
+
+        // 人格倾向
+        const personalityBiasVal = { ARMOR_RUSH: 1.2, AIR_BLITZ: 0.8, INFANTRY_TIDE: 0.6, ARTILLERY_FOCUS: 0.5, ECONOMY_EMPIRE: 0.9, COMMANDO_OPS: 0.7, DIPLOMAT: 0.4, GUERRILLA: 0.6, ELITE: 0.3, SIEGE: 0.5 };
+        const bias = personalityBiasVal[this.game.assignedPersonalities?.[this.playerId]] || 0.7;
+
+        const shoppingList = [];
+        let neededGold = 0;
+        const remaining = () => targetSpend - neededGold;
+
+        // 步兵
+        if (offensiveTarget.isCity || offensiveTarget.isBase || hasInfantry) {
+            const count = Math.max(2, Math.min(6, Math.floor(remaining() / 150)));
+            shoppingList.push({ type: 'INFANTRY', cost: 150, power: 6, count, reason: '占领军团' });
+            neededGold += 150 * count;
+        } else {
+            shoppingList.push({ type: 'INFANTRY', cost: 150, power: 6, count: 2, reason: '占领单位' });
+            neededGold += 300;
+        }
+
+        // 主战坦克
+        {
+            const count = Math.max(2, Math.min(8, Math.floor(remaining() / 600)));
+            shoppingList.push({ type: 'TANK', cost: 600, power: 12, count, reason: '主力推进' });
+            neededGold += 600 * count;
+        }
+
+        // 重型坦克
+        if (bias > 0.3 && remaining() >= 900) {
+            const count = Math.max(1, Math.min(5, Math.floor(remaining() / 900)));
+            shoppingList.push({ type: 'HEAVY_TANK', cost: 900, power: 15, count, reason: '重装突破' });
+            neededGold += 900 * count;
+        }
+
+        // 火炮
+        if (hasArmor || bias > 0.4) {
+            const count = Math.max(1, Math.min(5, Math.floor(remaining() / 500)));
+            shoppingList.push({ type: 'ARTILLERY', cost: 500, power: 13, count, reason: '火力覆盖' });
+            neededGold += 500 * count;
+        }
+
+        // 轻型火炮
+        if (remaining() >= 600 && bias > 0.25) {
+            const count = Math.min(3, Math.floor(remaining() / 600));
+            if (count > 0) {
+                shoppingList.push({ type: 'LIGHT_ARTILLERY', cost: 600, power: 11, count, reason: '机动火力' });
+                neededGold += 600 * count;
+            }
+        }
+
+        // 榴弹炮
+        if (bias > 0.3 && remaining() >= 800) {
+            const count = Math.min(2, Math.floor(remaining() / 800));
+            if (count > 0) {
+                shoppingList.push({ type: 'HOWITZER', cost: 800, power: 15, count, reason: '远程重炮' });
+                neededGold += 800 * count;
+            }
+        }
+
+        // 轰炸机
+        if (bias > 0.2 && remaining() >= 1200) {
+            const bomberCount = Math.min(3, Math.floor(remaining() / 1200));
+            shoppingList.push({ type: 'BOMBER', cost: 1200, power: 18, count: bomberCount, reason: '空中压制' });
+            neededGold += 1200 * bomberCount;
+        }
+
+        // 战斗机
+        if (bias > 0.15 && remaining() >= 800 && !hasAir) {
+            const fighterCount = Math.min(3, Math.floor(remaining() / 800));
+            if (fighterCount > 0) {
+                shoppingList.push({ type: 'FIGHTER', cost: 800, power: 16, count: fighterCount, reason: '制空权' });
+                neededGold += 800 * fighterCount;
+            }
+        }
+
+        // ---- 借款金额 ----
+        let loanAmount = Math.min(targetSpend, Math.ceil(neededGold / CONFIG.LOAN.STEP) * CONFIG.LOAN.STEP);
+        loanAmount = Math.min(loanAmount, tier.maxLoan);
+        if (loanAmount < CONFIG.LOAN.STEP) {
+            this._prevPowerRatio = powerRatio;
+            this._prevIncomeGap = incomeGap;
+            return;
+        }
+
+        // 还款压力检查（放宽到85%收入）
+        const totalRepay = Math.round(loanAmount * (1 + effRate));
+        const perTurn = Math.ceil(totalRepay / CONFIG.LOAN.REPAY_PERIOD);
+        if (perTurn > myIncome * 0.85) {
+            const maxLoan = Math.floor((myIncome * 0.85 * CONFIG.LOAN.REPAY_PERIOD) / (1 + effRate) / CONFIG.LOAN.STEP) * CONFIG.LOAN.STEP;
+            if (maxLoan < CONFIG.LOAN.STEP) {
+                this._prevPowerRatio = powerRatio;
+                this._prevIncomeGap = incomeGap;
+                return;
+            }
+            loanAmount = Math.min(loanAmount, maxLoan);
+        }
+
+        // ---- 执行借款 ----
+        const err = player.takeLoan(loanAmount, myIncome, enemyIncome);
+        if (err) {
+            this._prevPowerRatio = powerRatio;
+            this._prevIncomeGap = incomeGap;
+            return;
+        }
+
+        this._loanPlan = {
+            target: offensiveTarget,
+            shoppingList,
+            borrowedAmount: loanAmount,
+            perTurnRepay: perTurn,
+            turnTaken: this.game.turnNumber
+        };
+        // 贷款后进攻窗口：紧急4回合，高优3回合，机会2回合，预防1回合
+        const aggressionByPriority = { 1: 4, 2: 3, 3: 2, 4: 1 };
+        this._loanAggressionTurns = aggressionByPriority[triggerPriority] || 3;
+
+        const targetType = offensiveTarget.isBase ? '敌方基地' : offensiveTarget.isCity ? '城市' : '据点';
+        const priorityLabels = { 1: '紧急', 2: '高优', 3: '机会', 4: '预防' };
+        console.log(`[AI 智能贷款] ${player.name} (${tier.name}, 优先级:${priorityLabels[triggerPriority]}) 借款 ${loanAmount} 金 → 目标: ${targetType}(${offensiveTarget.q},${offensiveTarget.r}), 守军战力:${defenderPower.toFixed(0)} 缺口:${powerGap.toFixed(0)}, 采购:${shoppingList.map(i=>i.type+'x'+i.count).join(',')}, 每回合还 ${perTurn} 金`);
+
+        const unitsSummary = shoppingList.filter(i => i.count > 0).map(i => `${i.count}${CONFIG.UNIT_TYPES[i.type]?.name || i.type}`).join('、');
+        this.game.ui.showMessage(
+            `💰 ${player.name} 发行战争债券！(${priorityLabels[triggerPriority]})\n借款 ${loanAmount} 金 (利率${(effRate*100).toFixed(0)}%)，计划采购 ${unitsSummary}\n每回合还款 ${perTurn} 金 × ${CONFIG.LOAN.REPAY_PERIOD} 回合，目标：${targetType}(${offensiveTarget.q},${offensiveTarget.r})`,
+            triggerPriority <= 2 ? 'danger' : 'warning'
+        );
+
+        // 记录贷款事件到战争简史
+        const moraleBefore = morale;
+        this.game._addEvent(this.game.turnNumber,
+            `${player.name} 发行战争债券(${loanAmount}金)，士气${moraleBefore > 0 ? `${moraleBefore}→${CONFIG.LOAN.MORALE_BOOST}` : `从${moraleBefore}回升至${CONFIG.LOAN.MORALE_BOOST}`}`,
+            this.playerId === 0 ? 'red' : 'blue', 'loan');
+        this._prevPowerRatio = powerRatio;
+        this._prevIncomeGap = incomeGap;
+    }
+
+    // 智能找进攻目标：敌方前线城市，按价值×距离评分
+    findBestOffensiveTarget() {
+        const myUnits = this.game.players[this.playerId].units;
+        if (myUnits.length === 0) return null;
+
+        // 计算我方前线重心
+        let totalWeight = 0, weightedQ = 0, weightedR = 0;
+        for (const u of myUnits) {
+            const t = this.getUnitTile(u);
+            if (!t) continue;
+            const w = u.stats.attack * (u.currentHealth / u.stats.health);
+            weightedQ += t.q * w;
+            weightedR += t.r * w;
+            totalWeight += w;
+        }
+        if (totalWeight === 0) return null;
+        const centerQ = weightedQ / totalWeight;
+        const centerR = weightedR / totalWeight;
+
+        // 扫描敌方城市，评分 = 价值 / 距离
+        // 先计算敌方剩余城市数，用于降低基地优先级
+        const tiles = this.game.map.tiles;
+        const enemyCityCount = tiles.filter(t => 
+            t.isCity && !t.isBase && t.owner === 1 - this.playerId
+        ).length;
+        
+        let bestTarget = null;
+        let bestScore = -Infinity;
+        for (const tile of tiles) {
+            if (!tile.isCity && !tile.isBase) continue;
+            if (tile.isBase ? tile.baseOwner !== (1 - this.playerId) : tile.owner !== (1 - this.playerId)) continue;
+
+            const dist = Math.sqrt((tile.q - centerQ) ** 2 + (tile.r - centerR) ** 2);
+            if (dist > 15) continue; // 太远不考虑
+
+            let value = 0;
+            if (tile.isBase) value = 1000;
+            else if (tile.cityType === 'metropolis') value = 800;
+            else if (tile.cityType && CONFIG.CITY_CONFIG[tile.cityType]) value = CONFIG.CITY_CONFIG[tile.cityType].income;
+            else value = 300;
+
+            // 敌方城市多时，基地进攻价值应大打折扣，优先清城市
+            if (tile.isBase && enemyCityCount > 0) {
+                value = value / (enemyCityCount * 1.5 + 1); // 3城→5.5，值降到182
+            }
+
+            const score = value / Math.max(1, dist);
+            if (score > bestScore) {
+                bestScore = score;
+                bestTarget = tile;
+            }
+        }
+        return bestTarget;
+    }
+
     async executeTurn() {
         const playerName = this.game.players[this.playerId].name;
-        console.log(`\n========== ${playerName} AI回合开始 (V3.0) ==========`);
-        
+        const gameMode = this.game.gameMode || 'standard';
+        console.log(`\n========== ${playerName} AI回合开始 (V3.0 | ${gameMode}) ==========`);
+
+        // ========== 海战模式：回合最开始就强制升级海军天赋 ==========
+        if (this.game.gameMode === 'naval') {
+            const player = this.game.players[this.playerId];
+            const navyLvl = player.talents.navy || 0;
+            const navyCost = player.getTalentCost('navy');
+            console.log(`  [海战-入口] navyLv=${navyLvl}, money=$${player.money}, navyCost=$${navyCost}`);
+            if (navyLvl < 1 && navyCost && player.money >= navyCost) {
+                const result = player.upgradeTalent('navy');
+                if (result.success) {
+                    console.log(`  [海战-入口] ★★★ 强制解锁海军Lv1（运输+海军攻+15%）★★★ 花费$${result.cost} 剩余$${player.money}`);
+                } else {
+                    console.warn(`  [海战-入口] 海军升级失败: ${result.reason}`);
+                }
+            } else if (navyLvl < 1) {
+                console.log(`  [海战-入口] 资金不足($${player.money}/$${navyCost})，等待下回合`);
+            }
+            // 海军Lv2+：也在此处检查（提升防御/免疫补给）
+            if (navyLvl >= 1 && navyLvl < 3 && navyCost && player.money >= navyCost * 1.5) {
+                const result = player.upgradeTalent('navy');
+                if (result.success) {
+                    console.log(`  [海战-入口] ★ 升级海军Lv${result.newLevel} ★ 花费$${result.cost}`);
+                }
+            }
+        }
+
         // 0. 清理和准备
         this.cleanupDeadUnitMemory();  // 清理已死亡单位的记忆
         this.turnTargetAssignments.clear();  // 重置回合内目标分配追踪
@@ -4529,6 +6016,9 @@ class AdvancedAI {
             // 不要让初始化阻塞回合执行
         }
 
+        // 尝试晋升将领
+        this.tryPromoteGeneral();
+        
         // 更新城市归属变化记录（用于识别最近易主的城市）
         try {
             this.updateCityOwnerChanges();
@@ -4558,6 +6048,48 @@ class AdvancedAI {
             };
         }
         
+        // 2.5 尝试晋升将领 (AI 机制)
+        this.tryPromoteGeneral();
+        
+        // 2.6 进攻模式下的城市防守优先加成
+        // 当 AI 处于 PRESSURE/ATTACK_CITY 进攻模式时，若己方城市受到威胁，提升守城任务优先度
+        // 防止前线进攻后方丢城
+        this._cityDefenseBoost = 0;
+        if (strategicContext.mode === 'PRESSURE' || strategicContext.mode === 'ATTACK_CITY') {
+            const myCities = this.game.map.tiles.filter(t =>
+                t.isCity && !t.isBase && t.owner === this.playerId
+            );
+            const enemyUnits = this.game.players[1 - this.playerId].units;
+            let anyCityThreatened = false;
+            for (const city of myCities) {
+                const isBeingCaptured = city.capturingPlayer !== undefined && city.capturingPlayer !== null
+                    && city.capturingPlayer !== this.playerId;
+                const hasEnemyOnIt = city.units && city.units.some(u => u.owner !== this.playerId);
+                const hasDefender = city.units && city.units.some(u => u.owner === this.playerId);
+                if (isBeingCaptured || hasEnemyOnIt) {
+                    anyCityThreatened = true;
+                    break;
+                }
+                        if (!hasDefender) {
+                            for (const enemy of enemyUnits) {
+                                if (enemy.type !== 'INFANTRY' && enemy.type !== 'COMMANDO') continue;
+                                const enemyTile = this.game.map.tiles.find(t => t.units && t.units.includes(enemy));
+                                if (!enemyTile) continue;
+                                const dist = Utils.hexDistance(city.q, city.r, enemyTile.q, enemyTile.r);
+                        if (dist <= (enemy.stats.movement || 3) * 2 + 2) {
+                            anyCityThreatened = true;
+                            break;
+                        }
+                    }
+                }
+                if (anyCityThreatened) break;
+            }
+            if (anyCityThreatened) {
+                this._cityDefenseBoost = 600;
+                console.log('🛡️ 进攻模式城市防守加成：守城任务优先度 +600');
+            }
+        }
+        
         // 3. 局势评估
         const positionScore = this.unifiedEvaluator.evaluate(
             this.beamSearch.stateSnapshot.createSimulationState(), 
@@ -4565,6 +6097,36 @@ class AdvancedAI {
         );
         console.log(`✓ 综合评分: ${positionScore.toFixed(1)} (${this.getScoreDescription(positionScore)})`);
         
+        // 3.5 贷款评估（劣势方借款翻盘）
+        this.tryTakeLoan(strategicContext);
+
+        // 贷款后强制进攻模式：覆盖战略计划为目标导向的全力进攻（持续多回合）
+        if (this._loanAggressionTurns > 0) {
+            let attackTarget = this._loanPlan ? this._loanPlan.target : this.findBestOffensiveTarget();
+            // 目标不存在时：优先选最近的敌方城市，而非直奔基地
+            if (!attackTarget) {
+                const enemyCities = this.game.map.tiles.filter(t =>
+                    t.isCity && !t.isBase && t.owner === 1 - this.playerId
+                );
+                if (enemyCities.length > 0) {
+                    attackTarget = enemyCities[0]; // 找最近的
+                } else {
+                    attackTarget = this.game.map.tiles.find(t => t.isBase && t.baseOwner !== this.playerId);
+                }
+            }
+            const target = attackTarget;
+            console.log(`⚡ 贷款后绝地反攻模式 剩余${this._loanAggressionTurns}回合 → 目标: (${target.q},${target.r})`);
+            strategicContext = {
+                mode: 'ATTACK_CITY',
+                context: { forceRatio: 2.0, economyInfo: {}, gamePhase: 'late', aggressive: true },
+                target,
+                reason: `贷款绝地反击！剩余进攻窗口${this._loanAggressionTurns}回合`,
+                productionPriority: { INFANTRY: 0.30, TANK: 0.25, HEAVY_TANK: 0.25, ARTILLERY: 0.20, BOMBER: 0.30, FIGHTER: 0.10, LIGHT_ARTILLERY: 0.10, SUPPLY_TRUCK: 0.04 },
+                targetPriority: { CAPTURE: 1.0, ENEMY_BASE: 1.2, HIGH_VALUE: 0.8 },
+                riskTolerance: 1.0
+            };
+        }
+
         // 4. 使用 Beam Search 或任务系统
         if (this.config.useBeamSearch) {
             const actionPlan = this.beamSearch.search(strategicContext);
@@ -4583,11 +6145,28 @@ class AdvancedAI {
         // 5. 处理未行动单位
         await this.handleRemainingUnits(strategicContext);
         
-        // 6. 招募单位（使用战略层建议的优先级）
+        // 6. 评估并升级天赋（先花钱升级永久收益，剩余再暴兵）
+        this.evaluateTalentUpgrade(strategicContext);
+        
+        // 7. 招募单位（使用战略层建议的优先级 + 剩余资金）
         await this.executeRecruitmentV3(strategicContext);
         
-        // 7. 回合结束时再次调整单位顺序（保护脆弱单位）
+        // 8. 回合结束时再次调整单位顺序（保护脆弱单位）
         this.reorderUnitsForProtection();
+        
+        // 贷款进攻窗口递减（每回合-1）
+        if (this._loanAggressionTurns > 0) {
+            this._loanAggressionTurns--;
+            if (this._loanAggressionTurns <= 0) {
+                console.log(`  [贷款系统] 绝地反攻窗口关闭`);
+            }
+        }
+        
+        // 保存所有单位当前位置，用于跨回合震荡检测
+        for (const u of this.game.players[this.playerId].units) {
+            const tile = this.getUnitTile(u);
+            if (tile) u.__lastTurnPos = `${tile.q},${tile.r}`;
+        }
         
         console.log(`========== ${playerName} AI回合结束 ==========\n`);
     }
@@ -4595,6 +6174,18 @@ class AdvancedAI {
     // ========== 执行 Beam Search 生成的行动计划 ==========
     async executeActionPlan(actionPlan, strategicContext) {
         console.log('\n--- 执行最优行动计划 ---');
+        
+        // 【修复】攻击动作按射程排序：远程优先开火
+        actionPlan.sort((a, b) => {
+            if (a.type === 'ATTACK' && b.type === 'ATTACK') {
+                const aRange = a.unit?.stats?.range || 1;
+                const bRange = b.unit?.stats?.range || 1;
+                return bRange - aRange;
+            }
+            // ATTACK > CAPTURE > RECRUIT > MOVE
+            const order = { 'ATTACK': 0, 'CAPTURE': 1, 'RECRUIT': 2, 'MOVE': 3 };
+            return (order[a.type] ?? 0) - (order[b.type] ?? 0);
+        });
         
         for (const action of actionPlan) {
             try {
@@ -4638,7 +6229,7 @@ class AdvancedAI {
         
         // 执行攻击
         const attackFrom = this.getUnitTile(unit);
-        if (attackFrom && unit.movementLeft > 0 && action.targetTile) {
+        if (attackFrom && unit.movementLeft >= this.getAttackMovementCost(unit) && action.targetTile) {
             const targetTile = this.game.map.tiles.find(t => 
                 t.q === action.targetTile.q && t.r === action.targetTile.r
             );
@@ -4675,7 +6266,7 @@ class AdvancedAI {
     async executeCaptureAction(action) {
         const unit = action.unit;
         if (!unit || unit.movementLeft === 0) return;
-        if (unit.type !== 'INFANTRY') return;
+        if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO') return;
         
         const targetTile = this.game.map.tiles.find(t => 
             t.q === action.toTile.q && t.r === action.toTile.r
@@ -4691,6 +6282,7 @@ class AdvancedAI {
      * 执行招募动作
      */
     async executeRecruitAction(action) {
+        if (!action || !action.unitType) return;
         const player = this.game.players[this.playerId];
         if (player.money < action.cost) return;
         
@@ -4706,8 +6298,8 @@ class AdvancedAI {
     
     // ========== 使用任务系统执行（回退模式） ==========
     async executeWithTaskSystem(strategicContext) {
-        // 生成任务
-        const tasks = this.taskSystem.generateTasks(this.influenceMap, this.evaluator);
+        // 生成任务（传入当前模式，DEFEND模式下禁止进攻敌方基地/推进/扩张）
+        const tasks = this.taskSystem.generateTasks(this.influenceMap, this.evaluator, strategicContext.mode);
         console.log(`✓ 生成 ${tasks.length} 个任务`);
         this.logTopTasks(tasks, 5);
         
@@ -4730,7 +6322,19 @@ class AdvancedAI {
         
         if (remainingUnits.length === 0) return;
         
-        console.log(`\n--- 处理 ${remainingUnits.length} 个未行动单位 ---`);
+        // 【修复】远程单位先行动（火炮/轰炸机/轻型火炮优先开火）
+        const rangedOrder = { 'BOMBER': 0, 'ARTILLERY': 1, 'LIGHT_ARTILLERY': 2 };
+        remainingUnits.sort((a, b) => {
+            const aR = rangedOrder[a.type] ?? 10;
+            const bR = rangedOrder[b.type] ?? 10;
+            if (aR !== bR) return aR - bR;
+            // 范围大的单位优先
+            const aRange = a.stats?.range || 1;
+            const bRange = b.stats?.range || 1;
+            return bRange - aRange;
+        });
+        
+        console.log(`\n--- 处理 ${remainingUnits.length} 个未行动单位（远程优先） ---`);
         
         for (const unit of remainingUnits) {
             if (unit.movementLeft === 0) continue;
@@ -4738,8 +6342,8 @@ class AdvancedAI {
             const unitTile = this.getUnitTile(unit);
             if (!unitTile) continue;
             
-            // 【重要】检查步兵是否正在占领城市/基地，如果是则不要离开
-            if (unit.type === 'INFANTRY' && this.isCapturingCity(unit, unitTile)) {
+            // 【重要】检查步兵/特种兵是否正在占领城市/基地，如果是则不要离开
+            if ((unit.type === 'INFANTRY' || unit.type === 'COMMANDO') && this.isCapturingCity(unit, unitTile)) {
                 console.log(`  步兵 at (${unitTile.q},${unitTile.r}) 正在占领，保持位置`);
                 continue;  // 跳过这个单位，不要移动
             }
@@ -4748,12 +6352,12 @@ class AdvancedAI {
             
             // ========== 【新增】检查是否有记忆的目标 ==========
             const rememberedTask = this.getRememberedTask(unit);
-            if (rememberedTask && unit.type === 'INFANTRY' && rememberedTask.taskType === 'CAPTURE_CITY') {
+            if (rememberedTask && (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') && rememberedTask.taskType === 'CAPTURE_CITY') {
                 const targetTile = rememberedTask.targetTile;
                 const distToTarget = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
                 
                 // 如果目标仍然有效且在合理距离内，继续执行
-                if (distToTarget > 0 && distToTarget <= 8) {
+                if (distToTarget > 0 && distToTarget <= 15) {
                     console.log(`    [记忆] 继续前往目标城市 (${targetTile.q},${targetTile.r})，距离${distToTarget}`);
                     // 记录分配，防止其他单位重复
                     this.recordTargetAssignment(unit, targetTile);
@@ -4773,29 +6377,87 @@ class AdvancedAI {
                     console.log(`    发现可攻击目标，执行攻击`);
                     await this.performAttack(unit, target);
                     await this.delay(this.actionDelay / 2);
-                    continue;  // 攻击后继续下一个单位
+                    // 只有攻击后没有移动力或者是脆皮单位时才跳过
+                    if (unit.movementLeft === 0 || ['ARTILLERY', 'LIGHT_ARTILLERY'].includes(unit.type)) {
+                        continue;
+                    }
                 }
             }
             
             // 根据战略模式决定默认行为
             switch (strategicContext.mode) {
                 case 'DEFEND':
-                    // 防守模式：但如果敌人很近就主动出击
-                    const nearestEnemy = this.findNearestEnemy(unit, unitTile);
-                    if (nearestEnemy && nearestEnemy.distance <= 3) {
-                        await this.advanceTowardEnemy(unit, unitTile);
+                    // 防守模式：主动寻找威胁 — 兵力占优时消灭而非拦截
+                    const threatEnemy = this.findMostThreateningEnemy(unitTile, 5);
+                    if (threatEnemy) {
+                        const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+                        const distUnitToThreat = threatEnemy.distToUnit;
+                        const distBaseToThreat = threatEnemy.distToBase;
+                        
+                        // 评估对威胁的局部兵力对比
+                        const localForceRatio = this.evaluateLocalForceRatio(threatEnemy);
+                        const canWinDirect = this.canUnitWinFight(unit, threatEnemy.enemy);
+                        
+                        // 基地严重受威胁时（敌军距基地≤6格或基地已被占领中），降低接战门槛
+                        const baseSeverelyThreatened = distBaseToThreat <= 6 
+                            || (myBase && myBase.capturingPlayer === 1 - this.playerId);
+                        // 危急时兵力比>0.7就出击（宁可伤亡也要守）；平时需>1.5
+                        const crisisThreshold = baseSeverelyThreatened ? 0.7 : 1.5;
+                        const shouldEliminate = localForceRatio > crisisThreshold 
+                            || (canWinDirect && localForceRatio > (baseSeverelyThreatened ? 0.5 : 1.0));
+                        
+                        if (distBaseToThreat <= 6 || baseSeverelyThreatened) {
+                            // 威胁逼近基地（≤6格）→ 无条件拦截，狭路相逢勇者胜
+                            console.log(`    [防守] ${unit.type} 紧急拦截：敌军距基地${distBaseToThreat}格，兵力比${localForceRatio.toFixed(2)}x`);
+                            await this.advanceTowardEnemy(unit, unitTile);
+                        } else if (shouldEliminate) {
+                            console.log(`    [防守] ${unit.type} 主动剿灭：兵力比${localForceRatio.toFixed(2)}x，敌军距基地${distBaseToThreat}格`);
+                            await this.advanceTowardEnemy(unit, unitTile);
+                        } else {
+                            console.log(`    [防守] ${unit.type} 前置截击：兵力比${localForceRatio.toFixed(2)}x，敌军距基地${distBaseToThreat}格`);
+                            await this.moveToInterceptThreat(unit, unitTile, threatEnemy);
+                        }
                     } else {
-                        await this.moveTowardBase(unit, unitTile);
+                        // 无逼近敌军：若基地严重受威胁(被占领中)而单位远离，立即回防
+                        const myBase2 = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+                        if (myBase2 && myBase2.capturingPlayer === 1 - this.playerId) {
+                            // 基地正在被占领！所有单位立刻回防
+                            const distToBase = Utils.hexDistance(unitTile.q, unitTile.r, myBase2.q, myBase2.r);
+                            if (distToBase > 0) {
+                                console.log(`    [防守] ${unit.type} 紧急回防：基地正在被占领！`);
+                                await this.moveTowardBase(unit, unitTile, 0);
+                            }
+                        } else if (myBase2) {
+                            // 正常防御：在基地周边建立防御圈
+                            const distToBase = Utils.hexDistance(unitTile.q, unitTile.r, myBase2.q, myBase2.r);
+                            if (distToBase > 5) {
+                                await this.moveTowardBase(unit, unitTile, 4);
+                            }
+                        }
                     }
                     break;
                     
                 case 'EXPAND':
-                    // 扩张模式：【修改】步兵应分散去不同城市，而不是全去同一个目标
-                    if (unit.type === 'INFANTRY') {
-                        // 步兵优先找自己专属的安全中立城市
+                    // ====== 【防御优先】扩张前检查是否有己方城市受到威胁 ======
+                    const expandThreatenedCity = this.findMyThreatenedCity(unitTile);
+                    if (expandThreatenedCity) {
+                        const expandDistToCity = Utils.hexDistance(unitTile.q, unitTile.r, expandThreatenedCity.q, expandThreatenedCity.r);
+                        const expandMaxDefendDist = (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') ? 6 : 8;
+                        if (expandDistToCity <= expandMaxDefendDist) {
+                            console.log(`    [防守优先] ${unit.type} 回防受威胁城市(${expandThreatenedCity.q},${expandThreatenedCity.r})，距离${expandDistToCity}，原因:${expandThreatenedCity._threatReason || '城市受威胁'}`);
+                            this.recordTargetAssignment(unit, expandThreatenedCity);
+                            await this.moveUnitTo(unit, expandThreatenedCity);
+                            break;
+                        }
+                    }
+                    
+                    // 扩张模式：步兵/特种兵分散去不同中立城市
+                    if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') {
                         const safeCity = this.findSafeNeutralCity(unitTile);
                         if (safeCity) {
-                            console.log(`    [扩张] 步兵前往中立城市 (${safeCity.q},${safeCity.r})`);
+                            const distToCity = Utils.hexDistance(unitTile.q, unitTile.r, safeCity.q, safeCity.r);
+                            // 一旦选定中立城市就坚持前往，不因距离远就折返（防止震荡）
+                            console.log(`    [扩张] 步兵前往中立城市 (${safeCity.q},${safeCity.r}), 距离${distToCity}`);
                             this.rememberUnitTask(unit, safeCity, 'CAPTURE_CITY');
                             this.recordTargetAssignment(unit, safeCity);
                             await this.moveUnitTo(unit, safeCity);
@@ -4819,59 +6481,77 @@ class AdvancedAI {
                 case 'ATTACK_CITY':
                 case 'PRESSURE':
                 default:
-                    // 进攻/施压模式
-                    // 检查是否是激进进攻模式（军力大优势时）
+                    // 进攻/施压模式 — 优先攻城（夺敌方城市），其次推进
                     const isAggressive = strategicContext.context && strategicContext.context.aggressive;
                     const forceRatio = strategicContext.context ? strategicContext.context.forceRatio : 1;
                     const gamePhase = strategicContext.context ? strategicContext.context.gamePhase : 'mid';
                     
-                    // 【改进】前期所有单位都优先支持占领，而不是直奔敌方
-                    if (gamePhase === 'early') {
-                        // 前期步兵必须去占领城市
-                        if (unit.type === 'INFANTRY') {
-                            const safeCity = this.findSafeNeutralCity(unitTile);
-                            if (safeCity) {
-                                console.log(`    [前期] 步兵前往中立城市 (${safeCity.q},${safeCity.r})`);
-                                this.rememberUnitTask(unit, safeCity, 'CAPTURE_CITY');
-                                this.recordTargetAssignment(unit, safeCity);
-                                await this.moveUnitTo(unit, safeCity);
-                                break;
-                            }
-                        } else {
-                            // 前期其他单位：护送步兵或占领附近城市方向移动
-                            const nearestNeutral = this.findNearestNeutralCity(unitTile);
-                            if (nearestNeutral) {
-                                const distToNeutral = Utils.hexDistance(unitTile.q, unitTile.r, nearestNeutral.q, nearestNeutral.r);
-                                if (distToNeutral <= 6) {
-                                    console.log(`    [前期] ${unit.type}向中立城市方向移动`);
-                                    await this.moveUnitTo(unit, nearestNeutral);
-                                    break;
-                                }
-                            }
-                            // 没有近的中立城市，才向敌方推进
-                            await this.advanceTowardEnemy(unit, unitTile);
+                    // ====== 【防御优先】进攻前检查是否有己方城市受到威胁 ======
+                    // 防止一味进攻导致后方丢城
+                    const myThreatenedCity = this.findMyThreatenedCity(unitTile);
+                    if (myThreatenedCity) {
+                        const distToCity = Utils.hexDistance(unitTile.q, unitTile.r, myThreatenedCity.q, myThreatenedCity.r);
+                        const maxDefendDist = (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') ? 8 : 10;
+                        if (distToCity <= maxDefendDist) {
+                            console.log(`    [防守优先] ${unit.type} 回防受威胁城市(${myThreatenedCity.q},${myThreatenedCity.r})，距离${distToCity}，原因:${myThreatenedCity._threatReason || '城市受威胁'}`);
+                            this.recordTargetAssignment(unit, myThreatenedCity);
+                            await this.moveUnitTo(unit, myThreatenedCity);
                             break;
                         }
                     }
                     
-                    // 步兵优先检查是否有安全的中立城市可以占领（除非是激进模式）
-                    if (unit.type === 'INFANTRY' && !isAggressive) {
+                    // 【核心改动】步兵/特种兵优先寻找敌方空城或关键城市占领
+                    if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') {
+                        // 扩大搜索范围：优先找敌方空城，距离放宽到8格
+                        const enemyEmptyCity = this.findNearestEnemyCity(unitTile, true); // true = 只找空城
+                        if (enemyEmptyCity) {
+                            const distToEnemy = Utils.hexDistance(unitTile.q, unitTile.r, enemyEmptyCity.q, enemyEmptyCity.r);
+                            if (distToEnemy <= 8) {
+                                console.log(`    [夺城] 步兵占领敌方空城(${enemyEmptyCity.q},${enemyEmptyCity.r})，距离${distToEnemy}，类型:${enemyEmptyCity.cityType || '普通'}`);
+                                this.rememberUnitTask(unit, enemyEmptyCity, 'CAPTURE_CITY');
+                                this.recordTargetAssignment(unit, enemyEmptyCity);
+                                await this.moveUnitTo(unit, enemyEmptyCity);
+                                break;
+                            }
+                        }
+                        
+                        // 其次检查是否有敌方城市（哪怕有守军也先靠过去），放宽到7格
+                        const enemyCity = this.findNearestEnemyCity(unitTile, false); // false = 所有敌方城市
+                        if (enemyCity) {
+                            const distToEnemy = Utils.hexDistance(unitTile.q, unitTile.r, enemyCity.q, enemyCity.r);
+                            if (distToEnemy <= 7) {
+                                console.log(`    [夺城] 步兵靠近敌方城市(${enemyCity.q},${enemyCity.r})，距离${distToEnemy}`);
+                                this.rememberUnitTask(unit, enemyCity, 'CAPTURE_CITY');
+                                this.recordTargetAssignment(unit, enemyCity);
+                                await this.moveUnitTo(unit, enemyCity);
+                                break;
+                            }
+                        }
+                        
+                        // 再检查中立城市
                         const safeCity = this.findSafeNeutralCity(unitTile);
                         if (safeCity) {
                             const distToCity = Utils.hexDistance(unitTile.q, unitTile.r, safeCity.q, safeCity.r);
-                            if (distToCity <= 5) {  // 距离不远时优先占领（放宽到5格）
-                                console.log(`    步兵顺路占领安全城市 (${safeCity.q},${safeCity.r})`);
-                                // 记住目标，下回合继续
+                            if (distToCity <= 4) {
+                                console.log(`    [夺城] 步兵顺路占领中立城市(${safeCity.q},${safeCity.r})`);
                                 this.rememberUnitTask(unit, safeCity, 'CAPTURE_CITY');
                                 this.recordTargetAssignment(unit, safeCity);
                                 await this.moveUnitTo(unit, safeCity);
                                 break;
                             }
                         }
+                        
+                        // 没有可占领目标时，向敌方方向推进
+                        if (forceRatio > 1.1) {
+                            await this.aggressiveAdvance(unit, unitTile);
+                        } else {
+                            await this.advanceTowardEnemy(unit, unitTile);
+                        }
+                        break;
                     }
                     
-                    // 优势时更激进地推进
-                    if (forceRatio > 1.3) {
+                    // 非步兵单位：优势时激进推进，否则向敌方推进
+                    if (forceRatio > 1.1) {
                         console.log(`    军力优势(${forceRatio.toFixed(1)}x)，激进推进`);
                         await this.aggressiveAdvance(unit, unitTile);
                     } else {
@@ -4880,8 +6560,144 @@ class AdvancedAI {
                     break;
             }
             
-            await this.delay(this.actionDelay / 2);
         }
+
+        // ====== 3. 如果仍有剩余单位，强制推向前线（避免消极守图） ======
+        // 【修复】检查敌方基地是否可让步兵进入（格子未满且有步兵在途中）
+        const afterRemainingUnits = this.game.players[this.playerId].units.filter(u => 
+            u.movementLeft > 0 && (!u.vfxLockedUntil || u.vfxLockedUntil <= performance.now())
+        );
+
+        // 先检查步兵是否已在向敌方基地移动（用于基地空间管理）
+        const enemyPlayer = this.game.players[1 - this.playerId];
+        const eBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === enemyPlayer.id);
+        let baseHasInfantry = false;
+        let baseIsFull = false;
+        if (eBase && eBase.units) {
+            baseHasInfantry = eBase.units.some(u => (u.type === 'INFANTRY' || u.type === 'COMMANDO') && u.owner === this.playerId);
+            baseIsFull = eBase.units.length >= 3;
+        }
+
+        // ====== 基地清场：非步兵堵在基地格上，主动让位给附近的步兵 ======
+        if (eBase && eBase.units && !baseHasInfantry) {
+            const infantryNearby = afterRemainingUnits.filter(u =>
+                u.type === 'INFANTRY' && u.movementLeft > 0 &&
+                Utils.hexDistance(this.getUnitTile(u)?.q ?? 99, this.getUnitTile(u)?.r ?? 99, eBase.q, eBase.r) <= 3
+            );
+            if (infantryNearby.length > 0) {
+                // 有步兵在3格内 → 基地格上的非步兵/非特种兵全部让路
+                const blockers = eBase.units.filter(u => u.owner === this.playerId && u.type !== 'INFANTRY' && u.type !== 'COMMANDO');
+                for (const blocker of blockers) {
+                    const blockerTile = this.getUnitTile(blocker);
+                    if (!blockerTile) continue;
+                    const neighbors = this.game.map.getNeighborTiles(eBase.q, eBase.r)
+                        .filter(t => t.terrain !== 'water' && this.game.map.isPassable(t, blocker) && (!t.units || t.units.length < 3));
+                    if (neighbors.length > 0) {
+                        const target = neighbors.reduce((a, b) => {
+                            const da = Utils.hexDistance(blockerTile.q, blockerTile.r, a.q, a.r);
+                            const db = Utils.hexDistance(blockerTile.q, blockerTile.r, b.q, b.r);
+                            return da < db ? a : b;
+                        });
+                        console.log(`    [基地清场] ${blocker.type} 让出基地格，步兵(${infantryNearby.length}个)即将到达`);
+                        await this.moveUnitTo(blocker, target);
+                    }
+                }
+                // 刷新 baseIsFull（可能已腾出空位）
+                baseIsFull = eBase.units.length >= 3;
+                baseHasInfantry = eBase.units.some(u => (u.type === 'INFANTRY' || u.type === 'COMMANDO') && u.owner === this.playerId);
+            }
+        }
+
+        for (const idleUnit of afterRemainingUnits) {
+             const utile = this.getUnitTile(idleUnit);
+             if(!utile) continue;
+
+             // 再次检查是不是防守
+             if (this.isCapturingCity(idleUnit, utile)) continue;
+
+             if (eBase) {
+                  // 关键修复：敌方基地已满员且无己方占领导位 → 非步兵/非特种兵让路
+                  if (baseIsFull && !baseHasInfantry && idleUnit.type !== 'INFANTRY' && idleUnit.type !== 'COMMANDO') {
+                     // 移动到基地邻格等待，不堵在基地格内
+                     const neighbors = this.game.map.getNeighborTiles(eBase.q, eBase.r)
+                         .filter(t => t.terrain !== 'water' && this.game.map.isPassable(t, idleUnit));
+                     if (neighbors.length > 0) {
+                         const target = neighbors.reduce((a, b) => {
+                             const da = Utils.hexDistance(utile.q, utile.r, a.q, a.r);
+                             const db = Utils.hexDistance(utile.q, utile.r, b.q, b.r);
+                             return da < db ? a : b;
+                         });
+                         console.log(`    [基地空间管理] ${idleUnit.type} 让位，移动到基地邻格`);
+                         await this.moveUnitTo(idleUnit, target);
+                     }
+                     continue;
+                 }
+
+                  // 基地未满但无占领导位在附近 → 非步兵/非特种兵靠边
+                  if (!baseIsFull && !baseHasInfantry && idleUnit.type !== 'INFANTRY' && idleUnit.type !== 'COMMANDO') {
+                     const distToBase = Utils.hexDistance(utile.q, utile.r, eBase.q, eBase.r);
+                     if (distToBase <= 1) {
+                         // 已经在邻格，暂停推进避免占满基地
+                          const hasMyInfantryNearby = afterRemainingUnits.some(u =>
+                              (u.type === 'INFANTRY' || u.type === 'COMMANDO') && u !== idleUnit && u.movementLeft > 0 &&
+                             Utils.hexDistance(this.getUnitTile(u)?.q || 999, this.getUnitTile(u)?.r || 999,
+                                 eBase.q, eBase.r) <= 2
+                         );
+                         if (hasMyInfantryNearby) {
+                             console.log(`    [基地空间管理] ${idleUnit.type} 等待步兵先进入基地`);
+                             continue;
+                         }
+                     }
+                 }
+             }
+
+               console.log(`    [强制推进] ${idleUnit.type} 闲置，向敌方推进以增加作战密度`);
+               if (eBase) {
+                   // 防守模式下：强制推进改为主动防守
+                   if (strategicContext.mode === 'DEFEND') {
+                        const idleThreat = this.findMostThreateningEnemy(utile, 5);
+                       const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+                       const baseBeingCaptured = myBase && myBase.capturingPlayer === 1 - this.playerId;
+                       if (idleThreat) {
+                           const idleForceRatio = this.evaluateLocalForceRatio(idleThreat);
+                           const crisisActive = idleThreat.distToBase <= 6 || baseBeingCaptured;
+                           const idleShouldFight = idleForceRatio > (crisisActive ? 0.7 : 1.5) || idleThreat.distToBase <= 6;
+                           if (idleShouldFight) {
+                               await this.advanceTowardEnemy(idleUnit, utile);
+                           } else {
+                               await this.moveToInterceptThreat(idleUnit, utile, idleThreat);
+                           }
+                       } else if (baseBeingCaptured) {
+                           await this.moveTowardBase(idleUnit, utile, 0);
+                       } else {
+                           await this.moveTowardBase(idleUnit, utile, 4);
+                       }
+                   } else {
+                       // 非防守模式：优先向最近敌方城市推进，而非直奔基地
+                       const enemyCitiesRemain = this.game.map.tiles.filter(t =>
+                           t.isCity && !t.isBase && t.owner === 1 - this.playerId
+                       );
+                       let targetTile = eBase;
+                       if (enemyCitiesRemain.length >= 3) {
+                           // 敌方有3+城市时，导向最近城市而非基地
+                           let closestCity = null, closestDist = Infinity;
+                           for (const ct of enemyCitiesRemain) {
+                               const d = Utils.hexDistance(utile.q, utile.r, ct.q, ct.r);
+                               if (d < closestDist) { closestDist = d; closestCity = ct; }
+                           }
+                           if (closestCity) targetTile = closestCity;
+                       }
+                        if (['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'CARRIER'].includes(idleUnit.type)) {
+                            await this.moveUnitToOnce(idleUnit, targetTile, true);
+                        } else {
+                            await this.moveUnitTo(idleUnit, targetTile, true);
+                        }
+                  }
+              }
+             await this.delay(this.actionDelay / 2);
+        }
+
+        console.log('--- 未行动单位处理完成 ---');
     }
     
     /**
@@ -4905,16 +6721,290 @@ class AdvancedAI {
     }
     
     /**
-     * 向基地移动
+     * 找对基地威胁最大的敌人 — 按对基地的威胁权重排序，而非离单位距离
+     * 防守模式用此函数评估拦截优先级
      */
-    async moveTowardBase(unit, unitTile) {
+    findMostThreateningEnemy(unitTile, maxDist = 5) {
+        const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+        if (!myBase) return null;
+        
+        const enemies = this.game.players[1 - this.playerId].units;
+        const threats = [];
+        
+        for (const enemy of enemies) {
+            const enemyTile = this.getUnitTile(enemy);
+            if (!enemyTile) continue;
+            const distToBase = Utils.hexDistance(enemyTile.q, enemyTile.r, myBase.q, myBase.r);
+            if (distToBase > maxDist) continue;
+            
+            const distToUnit = Utils.hexDistance(unitTile.q, unitTile.r, enemyTile.q, enemyTile.r);
+            const threatRange = enemy.stats.movement + (enemy.stats.range || 1);
+            
+            // 威胁评分：越靠近基地 + 越高攻击力 + 在威胁范围内 = 越危险
+            let threatScore = (maxDist + 1 - distToBase) * 15;  // 近基地加分
+            threatScore += enemy.stats.attack * 0.5;             // 高攻加分
+            if (distToBase <= threatRange) threatScore += 40;    // 已在威胁范围，紧急
+            if (enemy.type === 'INFANTRY' && distToBase <= 2) threatScore += 60; // 步兵近基地极危险
+            const typeWeight = (AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS && 
+                               AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemy.type]) || 1;
+            threatScore *= typeWeight;
+            
+            threats.push({ enemy, tile: enemyTile, distToBase, distToUnit, threatScore, threatRange });
+        }
+        
+        threats.sort((a, b) => b.threatScore - a.threatScore);
+        return threats.length > 0 ? threats[0] : null;
+    }
+    
+    /**
+     * 【防御优先】查找需要防守的己方城市（非基地）
+     * 进攻/施压模式下，在推进前检查是否有己方城市受到威胁
+     * 返回最近的需要防守的城市tile，若无则返回null
+     */
+    findMyThreatenedCity(unitTile) {
+        const myCities = this.game.map.tiles.filter(t =>
+            t.isCity && !t.isBase && t.owner === this.playerId
+        );
+        const enemyUnits = this.game.players[1 - this.playerId].units;
+        
+        // 第1优先：城市正在被占领（最高紧急度）
+        for (const city of myCities) {
+            if (city.capturingPlayer !== undefined && city.capturingPlayer !== null
+                && city.capturingPlayer !== this.playerId) {
+                city._threatReason = `城市正在被占领(进度${city.captureProgress || 0})`;
+                return city;
+            }
+        }
+        
+        // 第2优先：敌军已踏入己方城市
+        for (const city of myCities) {
+            if (city.units && city.units.some(u => u.owner !== this.playerId)) {
+                city._threatReason = '敌军踏入我方城市';
+                return city;
+            }
+        }
+        
+        // 第3优先：无防务城市有敌军步兵/突击队逼近
+        let bestTarget = null;
+        let bestPriority = 0;
+        for (const city of myCities) {
+            const hasDefender = city.units && city.units.some(u => u.owner === this.playerId);
+            if (hasDefender) continue;
+            const distToUnit = Utils.hexDistance(unitTile.q, unitTile.r, city.q, city.r);
+            for (const enemy of enemyUnits) {
+                if (enemy.type !== 'INFANTRY' && enemy.type !== 'COMMANDO') continue;
+                const enemyTile = this.getUnitTile(enemy);
+                if (!enemyTile) continue;
+                const distToCity = Utils.hexDistance(city.q, city.r, enemyTile.q, enemyTile.r);
+                const detectRange = (enemy.stats.movement || 3) * 2 + 2;
+                if (distToCity <= detectRange) {
+                    const priority = (detectRange - distToCity) * 100 - distToUnit * 20;
+                    if (priority > bestPriority) {
+                        bestPriority = priority;
+                        bestTarget = city;
+                        city._threatReason = `敌军${enemy.type}距${distToCity}格逼近无防务城市`;
+                    }
+                }
+            }
+        }
+        if (bestTarget) return bestTarget;
+        
+        // 第4优先：有防务但兵力劣势的城市
+        for (const city of myCities) {
+            const distToUnit = Utils.hexDistance(unitTile.q, unitTile.r, city.q, city.r);
+            let enemyNearbyPower = 0;
+            let friendlyNearbyPower = 0;
+            for (const enemy of enemyUnits) {
+                const enemyTile = this.getUnitTile(enemy);
+                if (!enemyTile) continue;
+                const dist = Utils.hexDistance(city.q, city.r, enemyTile.q, enemyTile.r);
+                if (dist <= 4) enemyNearbyPower += enemy.stats.attack + enemy.stats.defense;
+            }
+            const myUnits = this.game.players[this.playerId].units;
+            for (const u of myUnits) {
+                const uTile = this.getUnitTile(u);
+                if (!uTile) continue;
+                const dist = Utils.hexDistance(city.q, city.r, uTile.q, uTile.r);
+                if (dist <= 3) friendlyNearbyPower += u.stats.attack + u.stats.defense;
+            }
+            if (enemyNearbyPower > friendlyNearbyPower * 1.3 && enemyNearbyPower > 0) {
+                const priority = enemyNearbyPower - friendlyNearbyPower - distToUnit * 15;
+                if (priority > bestPriority) {
+                    bestPriority = priority;
+                    bestTarget = city;
+                    city._threatReason = `城市兵力劣势(敌${enemyNearbyPower.toFixed(0)} vs 我${friendlyNearbyPower.toFixed(0)})`;
+                }
+            }
+        }
+        return bestTarget;
+    }
+    
+    /**
+     * 评估对威胁的局部兵力对比 — 我方在威胁附近的可战单位 vs 威胁
+     * 返回 ratio（我/敌），比值越高越应主动出击
+     */
+    evaluateLocalForceRatio(threatInfo) {
+        if (!threatInfo || !threatInfo.tile) return 0.5;
+        
+        const myUnits = this.game.players[this.playerId].units;
+        const enemyTile = threatInfo.tile;
+        const enemyPower = threatInfo.enemy.stats.attack + threatInfo.enemy.stats.defense * 0.7;
+        
+        let myPower = 0;
+        const searchRadius = 6;
+        for (const u of myUnits) {
+            if (u.movementLeft <= 0) continue;
+            const tile = this.getUnitTile(u);
+            if (!tile) continue;
+            const dist = Utils.hexDistance(tile.q, tile.r, enemyTile.q, enemyTile.r);
+            if (dist <= searchRadius) {
+                // 在范围内的我方单位都算战力
+                myPower += u.stats.attack + u.stats.defense * 0.7;
+            }
+        }
+        
+        return enemyPower > 0 ? myPower / enemyPower : 99;
+    }
+    
+    /**
+     * 快速判断本兵种能否打败敌方单位（兵种克制 + 战斗预测）
+     */
+    canUnitWinFight(unit, enemy) {
+        if (!unit || !enemy) return false;
+        try {
+            const unitTile = this.getUnitTile(unit);
+            const enemyTile = this.getUnitTile(enemy);
+            if (!unitTile || !enemyTile) return false;
+            
+            const prediction = this.combatCalc.predictCombat(unit, enemy, unitTile, enemyTile);
+            if (prediction) {
+                // 我方不会死，敌方可能死，或者造成可观伤害而自己几乎不受损
+                if (!prediction.willDie && prediction.expectedDamage >= enemy.health * 0.4) return true;
+                if (prediction.willDie && prediction.expectedDamage >= enemy.health * 0.7) return true; // 即使会死也能重创
+            }
+        } catch (e) {}
+        
+        // 回退：简单兵种克制判定
+        const typeAdvantage = {
+            'TANK': ['INFANTRY', 'ARTILLERY'],
+            'HEAVY_TANK': ['INFANTRY', 'ARTILLERY', 'TANK'],
+            'ARTILLERY': ['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'],
+            'INFANTRY': ['ARTILLERY'],
+            'FIGHTER': ['BOMBER', 'INFANTRY'],
+            'BOMBER': ['INFANTRY', 'ARTILLERY', 'TANK'],
+            'DESTROYER': ['INFANTRY', 'ARTILLERY', 'TANK', 'BOMBER', 'SUPPLY_TRUCK'],
+            'CRUISER': ['INFANTRY', 'ARTILLERY', 'TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'],
+            'BATTLESHIP': ['INFANTRY', 'TANK', 'HEAVY_TANK', 'ARTILLERY', 'BOMBER', 'SUPPLY_TRUCK'],
+            'CARRIER': ['INFANTRY', 'ARTILLERY', 'BOMBER', 'FIGHTER']
+        };
+        const goodTargets = typeAdvantage[unit.type] || [];
+        return goodTargets.includes(enemy.type);
+    }
+    
+    /**
+     * 向基地移动（防守模式用）
+     * @param {number} perimeter 防御圈半径，单位驻扎在此距离内不移动
+     */
+    async moveTowardBase(unit, unitTile, perimeter = 2) {
         const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
         if (!myBase) return;
         
         const dist = Utils.hexDistance(unitTile.q, unitTile.r, myBase.q, myBase.r);
-        if (dist <= 2) return; // 已经靠近基地
+        if (dist <= perimeter) return; // 已在防御圈内，不移动
         
         await this.moveUnitTo(unit, myBase);
+    }
+    
+    /**
+     * 移动到拦截威胁的位置 — 在基地和威胁敌方单位之间选一个有利的防御位置
+     * 用于防守模式下的主动出击：不追到敌人家门口，但在半路截击
+     */
+    async moveToInterceptThreat(unit, unitTile, threatInfo) {
+        const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+        if (!myBase || !threatInfo || !threatInfo.tile) {
+            await this.moveTowardBase(unit, unitTile, 3);
+            return;
+        }
+        
+        const enemyTile = threatInfo.tile;
+        const distToBase = threatInfo.distToBase;
+        const enemy = threatInfo.enemy;
+        
+        // 如果已经在攻击范围或有攻击能力，先尝试攻击
+        if (this.canAttack(unit)) {
+            const attackTarget = this.findBestNearbyTarget(unit);
+            if (attackTarget && attackTarget === enemy) {
+                await this.performAttack(unit, enemy);
+                if (unit.movementLeft === 0) return;
+            }
+        }
+        
+        // 如果敌军已经很近（≤3格），直接用 advanceTowardEnemy 贴身
+        if (distToBase <= 3) {
+            await this.advanceTowardEnemy(unit, unitTile);
+            return;
+        }
+        
+        // 如果本兵种克制敌方且兵力占优 → 主动进攻消灭而非被动截击
+        const canWin = this.canUnitWinFight(unit, enemy);
+        if (canWin && !['ARTILLERY', 'BOMBER'].includes(unit.type)) {
+            console.log(`    [拦截→追剿] ${unit.type} 克制${enemy.type}，转为主动追击`);
+            await this.advanceTowardEnemy(unit, unitTile);
+            return;
+        }
+        
+        // 策略：移动到基地和敌军之间的位置
+        // 非脆弱单位可推进更远（到威胁前方3-4格截击）
+        // 脆弱单位在基地周边3-5格建立防线
+        const isFragile = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'CARRIER'].includes(unit.type);
+        const interceptDist = isFragile ? Math.max(3, distToBase - 3) : Math.max(2, distToBase - 4);
+        
+        // 找到基地和敌军连线上的一个拦截位置
+        // 简化：直接在 base→enemy 方向上距离基地 interceptDist 的位置
+        const dq = enemyTile.q - myBase.q;
+        const dr = enemyTile.r - myBase.r;
+        const totalDist = Utils.hexDistance(myBase.q, myBase.r, enemyTile.q, enemyTile.r);
+        
+        if (totalDist <= 1) return; // 已经贴脸
+        
+        // 查范围内最佳防御格（离基地 interceptDist 格，且 passable）
+        let bestInterceptTile = null;
+        let bestScore = -Infinity;
+        const candidates = this.game.map.tiles.filter(t => {
+            if (t.terrain === 'water' && !unit._canEnterWater && !['FIGHTER', 'BOMBER', 'DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(unit.type)) return false;
+            if (!this.game.map.isPassable(t, unit)) return false;
+            const d = Utils.hexDistance(t.q, t.r, myBase.q, myBase.r);
+            return d >= interceptDist - 1 && d <= interceptDist + 1;
+        });
+        
+        for (const t of candidates) {
+            let score = 0;
+            const dToEnemy = Utils.hexDistance(t.q, t.r, enemyTile.q, enemyTile.r);
+            const dToBase = Utils.hexDistance(t.q, t.r, myBase.q, myBase.r);
+            // 越接近敌军推进线越好（基地到敌军的连线上）
+            const idealDist = (dToBase + dToEnemy);
+            // 理想位置 = 离敌军足够近可反击，又能掩护基地
+            if (dToEnemy <= (unit.stats.range || 1) + 1) score += 50; // 可在射程内打击
+            if (t.terrain === 'mountain') score += 15;
+            if (t.terrain === 'forest') score += 10;
+            if (t.isCity && t.owner === this.playerId) score += 25;
+            const threat = this.getTileThreat(t);
+            score -= threat * 0.5;
+            if (score > bestScore) {
+                bestScore = score;
+                bestInterceptTile = t;
+            }
+        }
+        
+        if (bestInterceptTile && bestInterceptTile !== unitTile) {
+            const dist = Utils.hexDistance(unitTile.q, unitTile.r, bestInterceptTile.q, bestInterceptTile.r);
+            if (dist <= 0) return;
+            console.log(`    [拦截] ${unit.type} 移动到拦截位置(${bestInterceptTile.q},${bestInterceptTile.r}), 距敌${Utils.hexDistance(bestInterceptTile.q, bestInterceptTile.r, enemyTile.q, enemyTile.r)}格`);
+            await this.moveUnitTo(unit, bestInterceptTile);
+        } else {
+            // 没有合适的拦截格，退守基地防御圈
+            await this.moveTowardBase(unit, unitTile, 3);
+        }
     }
     
     /**
@@ -4924,79 +7014,127 @@ class AdvancedAI {
         const enemyBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner !== this.playerId);
         if (!enemyBase) return;
         
+        // 防守模式下：推进目标改为最近的敌方威胁，而非敌方基地
+        const isDefendMode = this.game.aiPlayers[this.playerId]?.currentMode === 'DEFEND';
+        const forwardTarget = isDefendMode 
+            ? (this.findMostThreateningEnemy(unitTile, 5)?.tile || enemyBase)
+            : enemyBase;
+        
         // 优先攻击附近敌人
         if (this.canAttack(unit)) {
             const target = this.findBestNearbyTarget(unit);
             if (target) {
                 await this.performAttack(unit, target);
+                // 如果攻击后还有移动力，并且不是火炮/轰炸机，尝试继续推进
+                if (unit.movementLeft > 0 && !['ARTILLERY', 'BOMBER'].includes(unit.type)) {
+                    await this.moveUnitTo(unit, forwardTarget);
+                }
                 return;
             }
         }
         
-        // 脆弱单位特殊处理（火炮、轰炸机）
-        const isFragile = ['ARTILLERY', 'BOMBER'].includes(unit.type);
+        // 脆弱单位特殊处理（火炮、轰炸机）- 更激进的推进策略
+        const isFragile = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'CARRIER'].includes(unit.type);
+
+        // 隐匿特种兵：80%减伤+双倍伤害，主动猎杀脆弱单位
+        if (unit.type === 'COMMANDO' && unit._isHidden) {
+            // 优先在范围内寻找脆弱目标（火炮/轰炸机/轻炮/残血）
+            const nearbyEnemies = this.game.players[1 - this.playerId].units.filter(e => {
+                const et = this.getUnitTile(e);
+                if (!et) return false;
+                const d = Utils.hexDistance(unitTile.q, unitTile.r, et.q, et.r);
+                return d <= (unit.stats.range || 1) + unit.movementLeft;
+            });
+            // 脆弱单位优先：火炮系、轰炸机、残血坦克
+            const fragileTargets = nearbyEnemies.filter(e =>
+                ['ARTILLERY', 'LIGHT_ARTILLERY', 'BOMBER', 'HOWITZER'].includes(e.type) ||
+                (e.type === 'TANK' && e.currentHealth <= 12) ||
+                (e.type === 'HEAVY_TANK' && e.currentHealth <= 8) ||
+                (e.type === 'FIGHTER' && e.currentHealth <= 10)
+            );
+            if (fragileTargets.length > 0) {
+                // 向最近脆弱目标移动（不跳过攻击，进入正常攻击流程）
+                fragileTargets.sort((a, b) => {
+                    const at = this.getUnitTile(a), bt = this.getUnitTile(b);
+                    return Utils.hexDistance(unitTile.q, unitTile.r, at.q, at.r) -
+                           Utils.hexDistance(unitTile.q, unitTile.r, bt.q, bt.r);
+                });
+                const target = fragileTargets[0];
+                const targetTile = this.getUnitTile(target);
+                console.log(`    [隐匿猎杀] 特种兵追踪脆弱目标 ${target.stats.name}(${target.currentHealth}HP)`);
+                await this.moveUnitTo(unit, targetTile);
+                return;
+            }
+            // 无脆皮目标时向敌方腹地渗透
+            console.log(`    [隐匿渗透] 特种兵向敌方腹地推进`);
+            await this.moveUnitTo(unit, forwardTarget);
+            return;
+        }
         
         if (isFragile) {
             const threat = this.getTileThreat(unitTile);
             
-            // 【修改】轰炸机更激进：只有威胁超过80才撤退（之前60）
-            const retreatThreshold = unit.type === 'BOMBER' ? 80 : 60;
-            if (threat > retreatThreshold) {
-                console.log(`    ${unit.type} 当前位置危险(${threat}),撤退`);
+            // 贷款反攻窗口：禁止撤退，全力向前
+            const noRetreat = this._loanAggressionTurns > 0;
+            
+            // 进退滞回：上回合退缩过，本次提高推进门槛避免弹回
+            const retreatHysteresis = (AI_MOVE_COMBAT_CONFIG.STUCK && AI_MOVE_COMBAT_CONFIG.STUCK.HYSTERESIS) || 1;
+            const lastRetreatTurn = unit.__lastRetreatTurn || -999;
+            const recentlyRetreated = (this.game.turnNumber - lastRetreatTurn) <= retreatHysteresis;
+            const hysteresisMult = recentlyRetreated ? 1.6 : 1.0; // 刚退缩过则推进需要的威胁阈值提高60%
+            
+            // 大幅提高撤退阈值，避免脆皮单位稍遇威胁就后缩
+            const retreatThreshold = (unit.type === 'BOMBER' ? 250 : 200);
+            if (!noRetreat && threat > retreatThreshold) {
+                console.log(`    ${unit.type} 当前位置极度危险(${threat}),撤退`);
+                unit.__lastRetreatTurn = this.game.turnNumber;
                 await this.retreatToSafety(unit, unitTile);
                 return;
             }
             
-            // 【修改】轰炸机特殊处理：更主动地向前推进
+            // 轰炸机更激进推进（带滞回）
             if (unit.type === 'BOMBER') {
-                // 轰炸机优先向敌方推进，寻找攻击机会
-                if (threat < 50) {
-                    console.log(`    轰炸机主动推进（威胁${threat}）`);
-                    await this.moveUnitTo(unit, enemyBase);
+                const bomberAdvThreshold = recentlyRetreated ? 100 : 200;
+                if (threat < bomberAdvThreshold) {
+                    await this.moveUnitTo(unit, forwardTarget);
                 } else {
-                    console.log(`    轰炸机谨慎推进（威胁${threat}）`);
-                    await this.moveUnitToOnce(unit, enemyBase);
+                    await this.moveUnitToOnce(unit, forwardTarget);
                 }
                 return;
             }
-            
+
             // 查找友军前线
             const nearestFriend = this.findNearestFriendlyFrontline(unitTile);
-            const myDistToEnemy = Utils.hexDistance(unitTile.q, unitTile.r, enemyBase.q, enemyBase.r);
-            
+            const myDistToEnemy = Utils.hexDistance(unitTile.q, unitTile.r, forwardTarget.q, forwardTarget.r);
+
             if (nearestFriend) {
-                const friendDistToEnemy = Utils.hexDistance(nearestFriend.q, nearestFriend.r, enemyBase.q, enemyBase.r);
-                
-                // 如果落后友军太多（2格以上），就跟上
-                if (myDistToEnemy > friendDistToEnemy + 2) {
-                    console.log(`    ${unit.type} 跟随友军前进`);
-                    await this.moveUnitTo(unit, nearestFriend);  // 使用完整移动
+                const friendDistToEnemy = Utils.hexDistance(nearestFriend.q, nearestFriend.r, forwardTarget.q, forwardTarget.r);
+
+                if (myDistToEnemy > friendDistToEnemy + 3) {
+                    await this.moveUnitTo(unit, nearestFriend);
                     return;
                 }
-                
-                // 如果在友军附近且威胁不高，也可以继续推进
+
                 const distToFriend = Utils.hexDistance(unitTile.q, unitTile.r, nearestFriend.q, nearestFriend.r);
-                if (distToFriend <= 3 && threat < 30) {
-                    console.log(`    ${unit.type} 在友军附近，安全推进`);
-                    await this.moveUnitTo(unit, enemyBase);
+                if (distToFriend <= 3 && threat < (recentlyRetreated ? 70 : 120)) {
+                    await this.moveUnitTo(unit, forwardTarget);
                     return;
                 }
             }
-            
-            // 没有友军但威胁不高时，也可以推进
-            if (threat < 20) {
-                console.log(`    ${unit.type} 低威胁区域(${threat})，推进`);
-                await this.moveUnitTo(unit, enemyBase);
-            } else {
-                console.log(`    ${unit.type} 中等威胁(${threat})，谨慎移动`);
-                // 中等威胁时也移动，但只移动一步
-                await this.moveUnitToOnce(unit, enemyBase);
+
+            // 没有友军但威胁不高，也要推进（带滞回）
+            const lowThreat = recentlyRetreated ? 70 : 120;
+            const midThreat = recentlyRetreated ? 120 : 200;
+            if (threat < lowThreat) {
+                await this.moveUnitTo(unit, forwardTarget);
+            } else if (threat < midThreat) {
+                await this.moveUnitToOnce(unit, forwardTarget);
             }
             return;
         }
         
         // 非脆弱单位直接向敌方推进
-        await this.moveUnitTo(unit, enemyBase);
+        await this.moveUnitTo(unit, forwardTarget);
     }
     
     /**
@@ -5005,6 +7143,14 @@ class AdvancedAI {
     async aggressiveAdvance(unit, unitTile) {
         const enemyBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner !== this.playerId);
         if (!enemyBase) return;
+
+        // 诊断：记录敌方基地坐标与当前单位位置
+        const myOwnBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+        if (myOwnBase) {
+            const distToEnemy = Utils.hexDistance(unitTile.q, unitTile.r, enemyBase.q, enemyBase.r);
+            const distToOwn = Utils.hexDistance(unitTile.q, unitTile.r, myOwnBase.q, myOwnBase.r);
+            console.log(`    [激进诊断] ${unit.type}@(${unitTile.q},${unitTile.r}) 向敌基(${enemyBase.q},${enemyBase.r})推进, 距敌${distToEnemy} vs 距己${distToOwn}`);
+        }
         
         // 优先攻击附近敌人
         if (this.canAttack(unit)) {
@@ -5020,22 +7166,67 @@ class AdvancedAI {
         }
         
         // 脆弱单位在优势时也更大胆
-        const isFragile = ['ARTILLERY', 'BOMBER'].includes(unit.type);
+        const isFragile = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'CARRIER'].includes(unit.type);
+
+        // 隐匿特种兵：80%减伤，优势时主动猎杀，无目标时冲击基地
+        if (unit.type === 'COMMANDO' && unit._isHidden) {
+            const nearbyEnemies = this.game.players[1 - this.playerId].units.filter(e => {
+                const et = this.getUnitTile(e);
+                if (!et) return false;
+                const d = Utils.hexDistance(unitTile.q, unitTile.r, et.q, et.r);
+                return d <= (unit.stats.range || 1) + unit.movementLeft;
+            });
+            const fragileTargets = nearbyEnemies.filter(e =>
+                ['ARTILLERY', 'LIGHT_ARTILLERY', 'BOMBER', 'HOWITZER'].includes(e.type) ||
+                (e.type === 'TANK' && e.currentHealth <= 12) ||
+                (e.type === 'HEAVY_TANK' && e.currentHealth <= 8) ||
+                (e.type === 'FIGHTER' && e.currentHealth <= 10)
+            );
+            if (fragileTargets.length > 0) {
+                fragileTargets.sort((a, b) => {
+                    const at = this.getUnitTile(a), bt = this.getUnitTile(b);
+                    return Utils.hexDistance(unitTile.q, unitTile.r, at.q, at.r) -
+                           Utils.hexDistance(unitTile.q, unitTile.r, bt.q, bt.r);
+                });
+                const targetTile = this.getUnitTile(fragileTargets[0]);
+                console.log(`    [隐匿猎杀] 特种兵优势下追踪脆弱目标`);
+                await this.moveUnitTo(unit, targetTile);
+                return;
+            }
+            console.log(`    [隐匿突袭] 特种兵优势下直冲敌方基地`);
+            await this.moveUnitTo(unit, enemyBase);
+            return;
+        }
         
         if (isFragile) {
             const threat = this.getTileThreat(unitTile);
+            const noRetreat = this._loanAggressionTurns > 0;
             
-            // 只有非常危险时才撤退（阈值从60提高到80）
-            if (threat > 80) {
+            // 进退滞回：与advanceTowardEnemy保持一致
+            const retreatHysteresis = (AI_MOVE_COMBAT_CONFIG.STUCK && AI_MOVE_COMBAT_CONFIG.STUCK.HYSTERESIS) || 1;
+            const lastRetreatTurn = unit.__lastRetreatTurn || -999;
+            const recentlyRetreated = (this.game.turnNumber - lastRetreatTurn) <= retreatHysteresis;
+            
+            // 激进模式仍有保护：撤退阈值150（接近advanceTowardEnemy的200，避免模式切换震荡）
+            const retreatThreshold = recentlyRetreated ? 200 : 150;
+            if (!noRetreat && threat > retreatThreshold) {
                 console.log(`    ${unit.type} 极度危险，撤退`);
+                unit.__lastRetreatTurn = this.game.turnNumber;
                 await this.retreatToSafety(unit, unitTile);
                 return;
             }
             
-            // 威胁较高但有优势，谨慎推进
-            if (threat > 40) {
+            // 威胁较高但有优势，谨慎推进；贷款反攻期间全力推进
+            const cautiousThreshold = recentlyRetreated ? 120 : 80;
+            if (!noRetreat && threat > cautiousThreshold) {
                 console.log(`    ${unit.type} 优势下谨慎推进`);
                 await this.moveUnitToOnce(unit, enemyBase);
+                return;
+            }
+            
+            // 贷款反攻：无视威胁全力推进
+            if (noRetreat) {
+                await this.moveUnitTo(unit, enemyBase);
                 return;
             }
         }
@@ -5120,7 +7311,8 @@ class AdvancedAI {
         }
         
         if (bestTile) {
-            this.game.handleMove(bestTile);
+
+        this.game.handleMove(bestTile);
         }
         
         this.game.selectedTile = null;
@@ -5215,10 +7407,21 @@ class AdvancedAI {
                 score -= (distToMe - 6) * 20;
             }
             
-            // 敌人距离太近就不安全
+            // 敌人距离太近 → 轻度扣分（前期敌人少，3格内有1-2个敌人还算安全）
             if (minEnemyDist <= 3) {
-                score -= 100;  // 不安全
+                if (minEnemyDist <= 1) score -= 200;
+                else if (minEnemyDist <= 2) score -= 80;
+                else score -= 30;
             }
+
+            // 战略中心奖励
+            const earlyBoost = getNormalCityEarlyGameBoostFn(this.game.turn);
+            if (city.cityType === 'missile') score += 60;
+            else if (city.cityType === 'supply') score += 60;
+            else if (city.cityType === 'metropolis') score += 50;
+            else if (city.cityType === 'industrial') score += 30;
+            else if (city.cityType === 'airport') score += 30;
+            else score += Math.round(earlyBoost * 0.4); // 普通城镇早期经济优先
             
             if (score > bestScore) {
                 bestScore = score;
@@ -5231,8 +7434,9 @@ class AdvancedAI {
             console.log(`    [findSafeNeutralCity] 跳过${skippedCount}个已分配城市，共${neutralCities.length}个中立城市`);
         }
         
-        // 只有足够安全才返回
-        if (bestScore > -50) {
+        // 放宽阈值：前期中立方城市即使评分稍低也应考虑，避免步兵无目标折返
+        const minScoreThreshold = this.game.turnNumber <= 8 ? -80 : -50;
+        if (bestScore > minScoreThreshold) {
             if (bestCity) {
                 console.log(`    [findSafeNeutralCity] 找到城市 (${bestCity.q},${bestCity.r}), 评分${bestScore.toFixed(0)}`);
             }
@@ -5266,6 +7470,45 @@ class AdvancedAI {
         }
         
         return nearestCity;
+    }
+    
+    // 找到最近的敌方城市（emptyOnly=true只找空城，false找所有敌方城市）
+    findNearestEnemyCity(unitTile, emptyOnly = true) {
+        const enemyCities = this.game.map.tiles.filter(t => 
+            t.isCity && !t.isBase && t.owner === (1 - this.playerId)
+        );
+        if (enemyCities.length === 0) return null;
+        
+        // 优先战略中心类型（导弹 > 补给 > 大都市 > 工业/机场）
+        const strategicTypes = ['missile', 'supply', 'metropolis', 'industrial', 'airport'];
+        const earlyBoost = getNormalCityEarlyGameBoostFn(this.game.turn);
+        const scoreCity = (city) => {
+            const dist = Utils.hexDistance(unitTile.q, unitTile.r, city.q, city.r);
+            const isEmpty = !city.units || city.units.length === 0;
+            const typeIdx = strategicTypes.indexOf(city.cityType);
+            const typeBonus = typeIdx >= 0 ? (10 - typeIdx * 2) : Math.round(earlyBoost / 20); // 普通城镇早期加成
+            const emptyBonus = isEmpty ? 10 : 0;
+            return dist - typeBonus - emptyBonus; // 越小越好（距离近+类型好+空城）
+        };
+        
+        let bestCity = null;
+        let bestScore = Infinity;
+        
+        for (const city of enemyCities) {
+            // 如果只要空城但此城有守军，跳过
+            if (emptyOnly && city.units && city.units.length > 0) continue;
+            
+            // 检查分配数（最多2个步兵）
+            if (this.isTargetFullyAssigned(city, 2)) continue;
+            
+            const score = scoreCity(city);
+            if (score < bestScore) {
+                bestScore = score;
+                bestCity = city;
+            }
+        }
+        
+        return bestCity;
     }
     
     /**
@@ -5336,24 +7579,262 @@ class AdvancedAI {
         this.game.movableTiles = [];
     }
     
+    // ========== 预招募：腾空前线城市上的己方单位 ==========
+    async vacateFrontlineCitiesForRecruitment(recruitCities, enemies, strategicContext) {
+        const nowMs = performance.now();
+        // 收集所有前线可招募城市上驻留的己方单位（有移动力且未锁定）
+        const unitsToMove = [];
+        for (const city of recruitCities) {
+            if (!city.units || city.units.length === 0) continue;
+            for (const u of city.units) {
+                if (u.owner === this.playerId && u.movementLeft > 0 && (!u.vfxLockedUntil || u.vfxLockedUntil <= nowMs)) {
+                    // 不在占领中
+                        if ((u.type === 'INFANTRY' || u.type === 'COMMANDO') && this.isCapturingCity(u, city)) continue;
+                    unitsToMove.push({ unit: u, city });
+                }
+            }
+        }
+        if (unitsToMove.length === 0) return;
+        
+        console.log(`  [预招募腾空] 从${unitsToMove.length}个前线城市移出单位，腾出招募空间`);
+        
+        // 按距敌远近排序：离敌最近的城市上的单位优先移出（这些城市最需要招募位）
+        const cityDistCache = new Map();
+        for (const { city } of unitsToMove) {
+            let minD = Infinity;
+            for (const enemy of enemies) {
+                const et = this.getUnitTile(enemy);
+                if (!et) continue;
+                minD = Math.min(minD, Utils.hexDistance(city.q, city.r, et.q, et.r));
+            }
+            cityDistCache.set(city, minD);
+        }
+        unitsToMove.sort((a, b) => {
+            const da = cityDistCache.get(a.city) || 99;
+            const db = cityDistCache.get(b.city) || 99;
+            return da - db;  // 离敌近的优先
+        });
+        
+        for (const { unit, city } of unitsToMove) {
+            if (unit.movementLeft === 0) continue;
+            if (city.units && city.units.length < 3) continue; // 已经不满，不需要再移
+            
+            const unitTile = city; // unit 就在 city 格子上
+            
+            // 优先：找附近可攻击的敌军
+            if (this.canAttack(unit)) {
+                const target = this.findBestNearbyTarget(unit);
+                if (target) {
+                    console.log(`    [腾空] ${unit.type}@(${city.q},${city.r}) 攻击敌军后移出`);
+                    await this.performAttack(unit, target);
+                    await this.delay(this.actionDelay / 2);
+                    if (unit.movementLeft === 0) continue;
+                }
+            }
+            
+            // 其次：向敌军方向推进
+            const nearestEnemy = this.findNearestEnemy(unit, unitTile);
+            if (nearestEnemy && unit.movementLeft > 0) {
+                console.log(`    [腾空] ${unit.type}@(${city.q},${city.r}) 向敌军推进`);
+                await this.advanceTowardEnemy(unit, unitTile);
+                await this.delay(this.actionDelay / 2);
+                if (unit.movementLeft === 0) continue;
+            }
+            
+            // 最后：向敌人基地方向移动
+            if (unit.movementLeft > 0) {
+                const enemyBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner !== this.playerId);
+                if (enemyBase) {
+                    console.log(`    [腾空] ${unit.type}@(${city.q},${city.r}) 向敌军基地移动`);
+                    await this.moveUnitTo(unit, enemyBase);
+                    await this.delay(this.actionDelay / 2);
+                }
+            }
+        }
+    }
+    
     // ========== V3.0 招募系统 ==========
     async executeRecruitmentV3(strategicContext) {
         console.log('\n--- 招募单位 (V3.0) ---');
         
         const player = this.game.players[this.playerId];
-        const priorities = strategicContext.productionPriority;
-        
-        console.log(`战略模式: ${strategicContext.mode}, 生产优先级:`, 
-            Object.entries(priorities).map(([k, v]) => `${k}:${v.toFixed(1)}`).join(', '));
-        
+        let priorities = strategicContext.productionPriority;
+
+        if (this.game && this.game.gameMode === 'naval') {
+            console.log(`  [海战模式] 招募优先级: DESTROYER=${priorities.DESTROYER || 0}, CRUISER=${priorities.CRUISER || 0}, BATTLESHIP=${priorities.BATTLESHIP || 0}, CARRIER=${priorities.CARRIER || 0}`);
+            console.log(`  [海战模式] 海军单位数=${player.units.filter(u=>['DESTROYER','CRUISER','BATTLESHIP','CARRIER'].includes(u.type)).length}, 金钱=$${player.money}`);
+        }
+
+        // ========== 贷款兵力采购：借款后优先按清单招兵 ==========
+        if (this._loanPlan && this._loanPlan.shoppingList) {
+            console.log(`  [贷款兵力采购] 借款 ${this._loanPlan.borrowedAmount} 金，迭代前线招募中...`);
+            const enemies = this.game.players[1 - this.playerId].units;
+            
+            // 贷款兵力迭代前线招募：招募 → 移出城市 → 继续在同城招募，最大化前线部署
+            // 同一座前线城市在一个回合内可产出3+个单位，全部立刻投入战斗
+            const allUnitTypes = ['HEAVY_TANK', 'BOMBER', 'COMMANDO', 'TANK', 'ARTILLERY', 'FIGHTER', 'LIGHT_ARTILLERY', 'SUPPLY_TRUCK', 'INFANTRY'];
+            if (this.game && this.game.gameMode === 'naval') {
+                allUnitTypes.push('DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER');
+            }
+            let frontlineIterations = 0;
+            let frontlineKeepGoing = true;
+            let purchasedCount = 0;
+            
+            while (frontlineKeepGoing && frontlineIterations < 12) {
+                frontlineKeepGoing = false;
+                frontlineIterations++;
+                
+                // 重新收集前线城市（有空间且离敌≤8格）
+                let frontCities = this.game.map.tiles.filter(t => {
+                    if (t.units && t.units.length > 0 && t.units[0].owner !== this.playerId) return false;
+                    if (t.isBase) return t.baseOwner === this.playerId && (!t.units || t.units.length < 3);
+                    if (t.isCity) return t.owner === this.playerId && (!t.units || t.units.length < 3);
+                    return false;
+                });
+                
+                // 过滤：只保留距敌≤8格的前线城市
+                frontCities = frontCities.filter(c => {
+                    let minD = Infinity;
+                    for (const enemy of enemies) {
+                        const et = this.getUnitTile(enemy);
+                        if (!et) continue;
+                        minD = Math.min(minD, Utils.hexDistance(c.q, c.r, et.q, et.r));
+                    }
+                    return minD <= 8;
+                });
+                
+                if (frontCities.length === 0 || player.money < 150) break;
+                
+                // 按离敌距离排序：越近越优先招募
+                frontCities.sort((a, b) => {
+                    let da = Infinity, db = Infinity;
+                    for (const enemy of enemies) {
+                        const et = this.getUnitTile(enemy);
+                        if (!et) continue;
+                        da = Math.min(da, Utils.hexDistance(a.q, a.r, et.q, et.r));
+                        db = Math.min(db, Utils.hexDistance(b.q, b.r, et.q, et.r));
+                    }
+                    return da - db;
+                });
+                
+                let recruitedThisRound = false;
+                for (const city of frontCities) {
+                    if (player.money < 150) break;
+                    if (city.units && city.units.length >= 3) continue;
+                    
+                    // 按优先级尝试招募（重型→空中→地面）
+                    for (const ut of allUnitTypes) {
+                        const unitCost = CONFIG.UNIT_TYPES[ut] ? CONFIG.UNIT_TYPES[ut].cost : 9999;
+                        if (player.money < unitCost) continue;
+                        let allowed = ['INFANTRY', 'ARTILLERY'];
+                        if (city.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[city.cityType]) {
+                            allowed = CONFIG.CITY_CONFIG[city.cityType].options;
+                        } else if (city.isBase) {
+                            allowed = ['INFANTRY', 'COMMANDO', 'TANK', 'HEAVY_TANK', 'ARTILLERY', 'LIGHT_ARTILLERY', 'FIGHTER', 'BOMBER', 'SUPPLY_TRUCK'];
+                            if (this.game && this.game.gameMode === 'naval') {
+                                allowed.push('DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER');
+                            }
+                        }
+                        if (!allowed.includes(ut)) continue;
+                        if (this.game.recruitUnit(ut, city)) {
+                            console.log(`  → [贷款前线] ${ut} 于 (${city.q},${city.r}) [迭代第${frontlineIterations}轮]`);
+                            recruitedThisRound = true;
+                            frontlineKeepGoing = true;
+                            purchasedCount++;
+                            break;  // 每城每轮只招1个，防止堵死
+                        }
+                    }
+                }
+                
+                // 每轮招募后立即派遣新单位出击，腾出城市空间供下一轮
+                if (recruitedThisRound && player.money >= 150) {
+                    try {
+                        await this.handleRemainingUnits(strategicContext);
+                    } catch (e) {
+                        console.warn('贷款前线派遣出错', e);
+                    }
+                    
+                    // 强制清空：若有单位仍未离开前线城市，强行推向敌军方向
+                    for (const city of frontCities) {
+                        if (!city.units) continue;
+                        const stuckUnits = city.units.filter(
+                            u => u.owner === this.playerId && u.movementLeft > 0 &&
+                            (!u.vfxLockedUntil || u.vfxLockedUntil <= performance.now())
+                        );
+                        if (stuckUnits.length === 0) continue;
+                        
+                        const enemyBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner !== this.playerId);
+                        for (const su of stuckUnits) {
+                            const neighbors = this.game.map.getNeighborTiles(city.q, city.r);
+                            let bestNbr = null, bestDist = Infinity;
+                            for (const n of neighbors) {
+                                if (!this.game.map.isPassable(n, su)) continue;
+                                if (n.units && n.units.length >= 3) continue;
+                                if (n.units && n.units.some(u => u.owner !== this.playerId)) continue;
+                                const d = enemyBase ? Utils.hexDistance(n.q, n.r, enemyBase.q, enemyBase.r) : 0;
+                                if (d < bestDist) { bestDist = d; bestNbr = n; }
+                            }
+                            if (bestNbr) {
+                                await this.moveUnitToOnce(su, bestNbr);
+                                await this.delay(this.actionDelay / 3);
+                            }
+                        }
+                    }
+                }
+                
+                // 防止无限循环：如果本轮没招到任何单位，退出
+                if (!recruitedThisRound) break;
+            }
+            
+            // 贷款后处理所有新招募单位：下达进攻/占领任务
+            if (purchasedCount > 0) {
+                this.game.ui.showMessage(
+                    `⚔️ ${player.name} 用战争债券紧急征募 ${purchasedCount} 个单位，向目标发起反攻！`,
+                    'danger'
+                );
+                console.log(`  [贷款反攻] 处理${purchasedCount}个新招募单位，下达进攻/占领任务`);
+                try {
+                    await this.handleRemainingUnits(strategicContext);
+                    // 第二次处理：确保第一次处理后还有剩余Movement的单位也被使用
+                    await this.handleRemainingUnits(strategicContext);
+                } catch (e) {
+                    console.warn('处理新招募单位时出错', e);
+                }
+            }
+            
+            this._loanPlan = null;
+        }
+
         // 【改进】检测敌军堆叠情况
         const enemyStackInfo = this.analyzeEnemyStacking();
         if (enemyStackInfo.hasHeavyStacking) {
             console.log(`  检测到敌军重度堆叠: ${enemyStackInfo.maxStackCount}单位/格，需要AOE单位`);
         }
+
+        // 检测友军聚集情况（补给车价值评估）
+        try {
+            const myUnits = this.game.players[this.playerId].units;
+            const friendlyStackStats = new Map();
+            for (const u of myUnits) {
+                const t = this.getUnitTile(u);
+                if (!t) continue;
+                const key = `${t.q},${t.r}`;
+                friendlyStackStats.set(key, (friendlyStackStats.get(key) || 0) + 1);
+            }
+            let stackedTiles = 0, maxStack = 0;
+            for (const count of friendlyStackStats.values()) {
+                if (count > maxStack) maxStack = count;
+                if (count >= 2) stackedTiles++;
+            }
+            if (maxStack >= 3 || stackedTiles >= 2) {
+                console.log(`  检测到友军聚集: ${stackedTiles}个堆叠格, 最大${maxStack}单位/格 → 补给车价值提升`);
+            }
+        } catch (e) {}
         
-        // 找可招募的城市/基地
+        // 找可招募的城市/基地（排除被敌军占领的）
         let recruitCities = this.game.map.tiles.filter(t => {
+            // 有敌军在格子上，无法招募
+            if (t.units && t.units.length > 0 && t.units[0].owner !== this.playerId) return false;
             // 基地用baseOwner判断，城市用owner判断
             if (t.isBase) {
                 return t.baseOwner === this.playerId && (!t.units || t.units.length < 3);
@@ -5369,8 +7850,43 @@ class AdvancedAI {
             return;
         }
         
-        // 【改进】按威胁程度和前线距离排序，受威胁城市优先招募
+        // 【修复】前线优先：贷款/进攻窗口逐波推进，先近后远
         const enemyBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner !== this.playerId);
+        if (enemyBase) {
+            let farThreshold = 20;
+            if (this._loanAggressionTurns > 0) {
+                // 贷款反攻：第一波只在前线核心区（≤4格）招募，后续迭代再扩展
+                farThreshold = 4;
+                console.log(`  [贷款反攻] 第一波仅在前线${farThreshold}格核心区招募`);
+            }
+            const frontCities = recruitCities.filter(city => {
+                return Utils.hexDistance(city.q, city.r, enemyBase.q, enemyBase.r) <= farThreshold;
+            });
+            if (frontCities.length > 0) {
+                recruitCities = frontCities;
+            } else if (farThreshold < 20 && this._loanAggressionTurns > 0) {
+                // 贷款反攻下连最近的核心城市都满员 → 扩大到8格，不回退全图
+                const midCities = recruitCities.filter(city => {
+                    return Utils.hexDistance(city.q, city.r, enemyBase.q, enemyBase.r) <= 8;
+                });
+                if (midCities.length > 0) {
+                    recruitCities = midCities;
+                    console.log(`  [贷款反攻] 核心区满员，扩大到${8}格（${midCities.length}城）`);
+                } else {
+                    // 所有≤8格的城市都满了，回到全图
+                    recruitCities = this.game.map.tiles.filter(t => {
+                        if (t.units && t.units.length > 0 && t.units[0].owner !== this.playerId) return false;
+                        if (t.isBase) return t.baseOwner === this.playerId && (!t.units || t.units.length < 3);
+                        if (t.isCity) return t.owner === this.playerId && (!t.units || t.units.length < 3);
+                        return false;
+                    });
+                    console.log(`  [贷款反攻] 前线${8}格全满，回退全图${recruitCities.length}城`);
+                }
+            }
+            if (recruitCities.length === 0) return;
+        }
+        
+        // 【改进】按威胁程度和前线距离排序，受威胁城市优先招募
         const enemies = this.game.players[1 - this.playerId].units;
         
         // 计算每个城市的威胁程度
@@ -5413,6 +7929,14 @@ class AdvancedAI {
             if (a.isBase && !b.isBase) return 1;
             if (!a.isBase && b.isBase) return -1;
             
+            // 离战略目标最近的城市优先（部队出来就能投入战斗）
+            const strategicTarget = strategicContext.target;
+            if (strategicTarget) {
+                const taTarget = Utils.hexDistance(a.q, a.r, strategicTarget.q, strategicTarget.r);
+                const tbTarget = Utils.hexDistance(b.q, b.r, strategicTarget.q, strategicTarget.r);
+                if (Math.abs(taTarget - tbTarget) > 1) return taTarget - tbTarget;
+            }
+            
             // 受威胁的城市优先
             const threatA = cityThreatScores.get(a) || 0;
             const threatB = cityThreatScores.get(b) || 0;
@@ -5431,27 +7955,399 @@ class AdvancedAI {
         
         // 计算前线中心（用于权重计算）
         const frontlineCenter = this.recruitmentAdvisor ? this.recruitmentAdvisor.calculateFrontlineCenter(this.influenceMap) : null;
-        // 计算需要招募的单位（传入城市威胁分和前线中心以便按权重分配）
-        const recruitPlan = this.calculateRecruitPlan(player, priorities, recruitCities, strategicContext, enemyStackInfo, cityThreatScores, frontlineCenter);
+
+        // 智能预算：根据人格预留天赋升级资金
+        const persona = this.getPersona();
+        let talentReserve = 0;
+        if (persona) {
+            const cheapestUpgrade = Math.min(
+                ...Object.keys(CONFIG.TALENTS)
+                    .map(tid => player.getTalentCost(tid))
+                    .filter(c => c !== null)
+            );
+            if (cheapestUpgrade < Infinity) {
+                // 预留比例 = saveRatio (0.5-0.7) + 0.3 基数，确保中后期收入充裕时也持续预留
+                let reserveFactor = 0.35 + persona.saveRatio * 0.55;
+                // 世界支持度修正：重声望人格低支持时多储蓄以投资演说/外交恢复
+                const worldSup = player.worldSupport || 0;
+                const worldBias = persona.worldEventBias || 0.4;
+                if (worldBias >= 0.5 && worldSup < -20) {
+                    reserveFactor *= 1.2; // 急迫需要天赋升级恢复声望
+                } else if (worldBias < 0.35 && worldSup < -40) {
+                    reserveFactor *= 0.7; // 好战人格不在乎声望，更少储蓄
+                }
+                talentReserve = Math.round(cheapestUpgrade * reserveFactor);
+                console.log(`  预留天赋资金: $${talentReserve} (人格:${persona.name}, 最便宜升级:$${cheapestUpgrade})`);
+            }
+        }
+
+        // 还贷期间紧缩开支：不留天赋金，削减昂贵兵种权重
+        if (player.activeLoan && player.activeLoan.remainingTurns < CONFIG.LOAN.REPAY_PERIOD) {
+            talentReserve = 0;
+            priorities = Object.assign({}, priorities);
+            if (priorities.BOMBER) priorities.BOMBER *= 0.4;
+            if (priorities.HEAVY_TANK) priorities.HEAVY_TANK *= 0.5;
+            if (priorities.FIGHTER) priorities.FIGHTER *= 0.6;
+            console.log(`  [还贷中] 紧缩预算，不留天赋金，削减昂贵兵种权重`);
+        }
         
-        // 执行招募（每次招募后立即处理新单位以便当回合使用）
-        for (const rec of recruitPlan) {
-            if (player.money < rec.cost) break;
+        // 贷款进攻窗口：不留天赋金全力暴兵，但保持重型单位权重（它们是反击核心力量）
+        if (this._loanAggressionTurns > 0) {
+            talentReserve = 0;
+            console.log(`  [贷款反攻] 不留天赋金全力暴兵(剩余${this._loanAggressionTurns}回合)，所有兵种权重正常`);
+        }
 
-            // 再次检查城市容量
-            if (rec.city.units && rec.city.units.length >= 3) continue;
+        // 海战模式：预留海军天赋升级金（运输能力是核心）
+        if (this.game && this.game.gameMode === 'naval') {
+            const navyLvl = player.talents.navy || 0;
+            if (navyLvl < 1) {
+                const navyCost = player.getTalentCost('navy');
+                if (navyCost) {
+                    talentReserve = Math.max(talentReserve, Math.round(navyCost * 0.8));
+                    console.log(`  [海战模式] ${persona.name} 海军Lv0→1 预留$${talentReserve}抢先解锁运输`);
+                }
+            } else if (navyLvl < 3) {
+                // Lv1→2 / Lv2→3：适度预留
+                const navyCost = player.getTalentCost('navy');
+                if (navyCost) {
+                    talentReserve = Math.max(talentReserve, Math.round(navyCost * 0.45));
+                }
+            }
+        }
 
-            console.log(`→ 招募 ${CONFIG.UNIT_TYPES[rec.unitType].name} 于 (${rec.city.q},${rec.city.r}) [${rec.reason}]`);
-            this.game.recruitUnit(rec.unitType, rec.city);
-            await this.delay(this.actionDelay);
+        // 海战模式：若无海军单位，强制购买至少1艘驱逐舰开辟制海权
+        if (this.game && this.game.gameMode === 'naval') {
+            // 【沿海目标检测】无可攻击的敌方/中立沿海城市时，跳过海军招募节省资源
+            const enemyId = this.playerId === 0 ? 1 : 0;
+            const hasCoastalTargets = (() => {
+                const allTiles = this.game.map.tiles;
+                for (const tile of allTiles) {
+                    if (!tile.isCity) continue;
+                    if (tile.owner !== enemyId && tile.owner !== null && tile.owner !== -1) continue;
+                    // 检查2格内是否有水域
+                    const nearby = this.game.map.getTilesInRange(tile.q, tile.r, 2);
+                    if (nearby.some(t => t.terrain === 'water')) return true;
+                }
+                return false;
+            })();
+            if (!hasCoastalTargets) {
+                console.log('  [海战模式] 无可攻击的敌方/中立沿海城市，跳过本回合海军招募');
+            }
+            if (hasCoastalTargets) {
+            const myNaval = player.units.filter(u =>
+                ['DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(u.type)
+            );
+            if (myNaval.length === 0) {
+                const destroyerCost = player.getUnitCost('DESTROYER');
+                if (player.money >= destroyerCost && player.money >= talentReserve + destroyerCost) {
+                    const ports = recruitCities.filter(c => c.cityType === 'port' && (!c.units || c.units.length < 3));
+                    if (ports.length > 0) {
+                        console.log(`  [海战模式] 无海军！强制购置驱逐舰开辟制海权 ($${destroyerCost})`);
+                        const port = ports[0];
+                        const recruited = this.game.recruitUnit('DESTROYER', port);
+                        if (recruited) {
+                            player.money -= destroyerCost;
+                            await this.delay(this.actionDelay);
+                        }
+                    } else {
+                        console.log(`  [海战模式] 无可用港口招募驱逐舰（港口${recruitCities.filter(c=>c.cityType==='port').length}个，有空位${ports.length}个）`);
+                    }
+                }
+            }
 
-            // 立即处理新招募单位，使其能在本回合参与行动（例如占领/攻击/移动）
+            // 每回合海军专属招募通道：预留 ~40% 资金买船，确保海军发展不被陆军挤占
+            const navalBudget = Math.floor(player.money * 0.40);
+            const navalTypes = ['BATTLESHIP', 'CARRIER', 'CRUISER', 'DESTROYER']; // 贵的优先
+            const navalPorts = recruitCities.filter(c =>
+                (c.cityType === 'port' || c.isBase) &&
+                (!c.units || c.units.length < 3)
+            );
+            if (navalPorts.length > 0 && navalBudget >= player.getUnitCost('DESTROYER')) {
+                let navalSpent = 0;
+                for (const ntype of navalTypes) {
+                    if (navalSpent >= navalBudget) break;
+                    const ncost = player.getUnitCost(ntype);
+                    if (player.money < ncost) continue;
+                    // 找有空位的港口/基地
+                    const availPort = navalPorts.find(c => !c.units || c.units.length < 3);
+                    if (!availPort) break;
+                    // 检查设施是否允许招募该海军类型
+                    const allowed = availPort.cityType && CONFIG.CITY_CONFIG[availPort.cityType]
+                        ? CONFIG.CITY_CONFIG[availPort.cityType].options
+                        : (availPort.isBase ? CONFIG.CITY_CONFIG['base'].options : []);
+                    if (!allowed.includes(ntype)) continue;
+                    console.log(`  [海战] 海军通道招募 ${ntype}@(${availPort.q},${availPort.r}) $${ncost}`);
+                    const recruited = this.game.recruitUnit(ntype, availPort);
+                    if (recruited) {
+                        navalSpent += ncost;
+                        await this.delay(50);
+                    }
+                }
+                if (navalSpent > 0) console.log(`  [海战] 海军通道花费 $${navalSpent} / 预算 $${navalBudget}`);
+            }
+            } // end hasCoastalTargets guard
+        }
+
+        // 【预招募腾空】将前线城市上的己方单位移出，腾出招募槽位
+        // 这样新招募的单位可以立即部署在最前线，而不是被堵在后方
+        await this.vacateFrontlineCitiesForRecruitment(recruitCities, enemies, strategicContext);
+
+        // ====== 【紧急驻防招募】敌军步兵/突击队距城市≤3格 → 强制招募步兵原地驻守 ======
+        // 在当前城市直接招募至少2个步兵，并禁止其本回合移动或攻击
+        {
+            const myCities = recruitCities.filter(t => t.owner === this.playerId && (!t.units || t.units.length < 3));
+            for (const city of myCities) {
+                if (player.money < player.getUnitCost('INFANTRY')) break;
+
+                // 检查是否有敌方步兵/突击队在3格内
+                let enemyInfantryNearby = false;
+                for (const enemy of enemies) {
+                    if (enemy.type !== 'INFANTRY' && enemy.type !== 'COMMANDO') continue;
+                    const enemyTile = this.getUnitTile(enemy);
+                    if (!enemyTile) continue;
+                    const dist = Utils.hexDistance(city.q, city.r, enemyTile.q, enemyTile.r);
+                    if (dist <= 3) { enemyInfantryNearby = true; break; }
+                }
+                if (!enemyInfantryNearby) continue;
+
+                // 统计城中己方步兵数量（含突击队，因突击队也可占领）
+                const infantryOnCity = city.units
+                    ? city.units.filter(u => (u.type === 'INFANTRY' || u.type === 'COMMANDO') && u.owner === this.playerId).length
+                    : 0;
+                const deficit = Math.min(2, 2 - infantryOnCity);
+                if (deficit <= 0) continue;
+
+                console.log(`  [紧急驻防] 城市(${city.q},${city.r})有敌步/特≤3格，城中${infantryOnCity}/2步兵，缺${deficit}，强制招募`);
+
+                for (let i = 0; i < deficit; i++) {
+                    if (player.money < player.getUnitCost('INFANTRY')) break;
+                    if (city.units && city.units.length >= 3) break;
+
+                    const preCount = city.units ? city.units.length : 0;
+                    const recruited = this.game.recruitUnit('INFANTRY', city);
+                    if (recruited && city.units && city.units.length > preCount) {
+                        // 找到刚招募的步兵并禁止其本回合行动
+                        const newUnit = city.units[city.units.length - 1];
+                        if (newUnit && newUnit.type === 'INFANTRY' && newUnit.owner === this.playerId) {
+                            newUnit.movementLeft = 0;
+                            console.log(`    ✓ 步兵@(${city.q},${city.r})原地驻守(move=0)，本回合不移动不攻击`);
+                        }
+                    }
+                    await this.delay(this.actionDelay);
+                }
+            }
+        }
+
+        // ====== 【独立驻防守城填充】仅对受敌军威胁的城市补充至2步兵 ======
+        {
+            const INF_COST = player.getUnitCost('INFANTRY');
+            const allMyCities = this.game.map.tiles.filter(t =>
+                (t.isCity || t.isBase) && t.owner === this.playerId
+            );
+            // 先计算每个城市的威胁程度
+            const enemies = this.game.players[1 - this.playerId].units;
+            const cityThreatMap = new Map();
+            for (const city of allMyCities) {
+                let minDist = Infinity;
+                for (const enemy of enemies) {
+                    const et = this.getUnitTile(enemy);
+                    if (!et) continue;
+                    const d = Utils.hexDistance(city.q, city.r, et.q, et.r);
+                    if (d < minDist) minDist = d;
+                }
+                cityThreatMap.set(city, minDist);
+            }
+            // 按威胁距离排序：最近威胁的城市优先
+            const threatenedFirst = [...allMyCities].sort((a, b) => (cityThreatMap.get(a) || 99) - (cityThreatMap.get(b) || 99));
+            for (const city of threatenedFirst) {
+                const minDist = cityThreatMap.get(city) || 99;
+                // 仅对受威胁城市驻防：基地威胁距≤4，普通城市威胁距≤3
+                const threatThreshold = city.isBase ? 4 : 3;
+                if (minDist > threatThreshold) continue;
+                if (player.money < INF_COST) break;
+                // 腾空满员但无步兵的城市：移出一个非步兵单位
+                if (city.units && city.units.length >= 3) {
+                    const infHere = city.units.filter(u => u.owner === this.playerId && (u.type === 'INFANTRY' || u.type === 'COMMANDO')).length;
+                    if (infHere >= 2) continue; // 已有足量驻守
+                    const toMove = city.units.find(u => u.owner === this.playerId && u.movementLeft > 0 && u.type !== 'INFANTRY' && u.type !== 'COMMANDO');
+                    if (toMove) {
+                        const neighbors = this.game.map.getNeighborTiles(city.q, city.r)
+                            .filter(n => this.game.map.isPassable(n, toMove) && (!n.units || n.units.length < 3) && !n.units?.some(u2 => u2.owner !== this.playerId));
+                        if (neighbors.length > 0) {
+                            await this.moveUnitToOnce(toMove, neighbors[0]);
+                            await this.delay(this.actionDelay / 3);
+                        }
+                    }
+                    if (city.units && city.units.length >= 3) continue; // 腾空失败，跳过
+                }
+                const infantryOnCity = city.units
+                    ? city.units.filter(u => (u.type === 'INFANTRY' || u.type === 'COMMANDO') && u.owner === this.playerId).length
+                    : 0;
+                const deficit = 2 - infantryOnCity;
+                if (deficit <= 0) continue;
+                for (let i = 0; i < deficit; i++) {
+                    if (player.money < INF_COST) break;
+                    if (city.units && city.units.length >= 3) break;
+                    const preCount = city.units ? city.units.length : 0;
+                    const recruited = this.game.recruitUnit('INFANTRY', city);
+                    if (recruited && city.units && city.units.length > preCount) {
+                        const newUnit = city.units[city.units.length - 1];
+                        if (newUnit && newUnit.type === 'INFANTRY' && newUnit.owner === this.playerId) {
+                            newUnit.movementLeft = 0;
+                            console.log(`  [驻防守城] 步兵@(${city.q},${city.r}) 驻守(move=0)，缺${deficit}`);
+                        }
+                    }
+                    await this.delay(this.actionDelay / 2);
+                }
+            }
+        }
+
+        // 执行招募（按成本升序：便宜的先买，避免贵的买完break跳过便宜的）
+        const executeRecruitPass = async (plan) => {
+            plan.sort((a, b) => a.cost - b.cost);
+            let recruitedAny = false;
+            let recruitedThisPass = 0;
+            // 每轮最多招3个单位就返回，留给外层迭代做派遣→再招（逐波推进）
+            const maxPerPass = 3;
+            for (const rec of plan) {
+                if (player.money < rec.cost) break;
+                if (rec.city.units && rec.city.units.length >= 3) continue;
+                console.log(`→ 招募 ${CONFIG.UNIT_TYPES[rec.unitType].name} 于 (${rec.city.q},${rec.city.r}) [${rec.reason}]`);
+                const recruited = this.game.recruitUnit(rec.unitType, rec.city);
+                if (!recruited) {
+                    const city = rec.city;
+                    const cu = city.units ? city.units.length : 0;
+                    const ownerMatch = city.isBase ? (city.baseOwner === this.playerId) : (city.owner === this.playerId);
+                    const allowed = city.cityType && CONFIG.CITY_CONFIG[city.cityType] ? CONFIG.CITY_CONFIG[city.cityType].options.join(',') : '?';
+                    console.warn(`  招募失败: ${rec.unitType}@(${city.q},${city.r}) 城类型=${city.cityType||'?'} 已驻${cu}/3 归属=${ownerMatch} 允许=${allowed} 金钱=$${player.money}/${rec.cost}`, rec.reason);
+                    break;
+                }
+                // 驻守单位：锁定原地，禁止移动（防被handleRemainingUnits调走）
+                if (rec.garrison && rec.city.units && rec.city.units.length > 0) {
+                    const newest = rec.city.units[rec.city.units.length - 1];
+                    if (newest && newest.owner === this.playerId && (newest.type === 'INFANTRY' || newest.type === 'COMMANDO')) {
+                        newest.movementLeft = 0;
+                    }
+                }
+                recruitedAny = true;
+                recruitedThisPass++;
+                await this.delay(this.actionDelay);
+                if (recruitedThisPass >= maxPerPass) break; // 贷款期分批，给派遣留机会
+            }
+            return recruitedAny;
+        };
+
+        // 跳过批量招募计划，全程使用迭代招募（招→派→招逐波推进）
+        // calculateRecruitPlan 一次性生成大量单位会有"瞬移"观感，迭代更自然
+        console.log('  [招募] 使用逐波招募（每轮≤3单位，招募后立即派遣）');
+        
+        // 迭代招募：前线部队移走后城市腾出空间 → 继续招募 → 再移动 → 循环
+        // 解决"前线城满员后只能去后方招兵"的问题
+        let iterationCount = 0;
+        // ====== 逐波推进招募：前线招募 → 调度 → 再在前线招募 ======
+        // 贷款反攻模式下使用渐进距离带：先近后远，逐波扩展
+        const isLoanWave = this._loanAggressionTurns > 0;
+        // 距离带：[起始距离, 扩展距离, ...]，每波用一个新的距离带
+        const distanceBands = isLoanWave ? [4, 6, 8, 12, 20] : [20];
+        let bandIndex = 0;
+        
+        while (player.money > 150 && iterationCount < 8) {
+            iterationCount++;
+            // 重新收集有空间的可用城市
+            let iterCities = this.game.map.tiles.filter(t => {
+                if (t.units && t.units.length > 0 && t.units[0].owner !== this.playerId) return false;
+                if (t.isBase) return t.baseOwner === this.playerId && (!t.units || t.units.length < 3);
+                if (t.isCity) return t.owner === this.playerId && (!t.units || t.units.length < 3);
+                return false;
+            });
+            if (iterCities.length === 0) break;
+            
+            // 逐波扩展距离带：每波使用当前band的距离上限
+            if (enemyBase) {
+                const currentBandMax = bandIndex < distanceBands.length ? distanceBands[bandIndex] : 20;
+                let bandFiltered = iterCities.filter(c => Utils.hexDistance(c.q, c.r, enemyBase.q, enemyBase.r) <= currentBandMax);
+                if (bandFiltered.length > 0) {
+                    iterCities = bandFiltered;
+                }
+                // 如果当前距离带无可用城市且band未用尽 → 跳过本带直接到下一个
+                if (iterCities.length === 0 && bandIndex + 1 < distanceBands.length) {
+                    bandIndex++;
+                    const nextBand = distanceBands[bandIndex] || 20;
+                    let nextFiltered = this.game.map.tiles.filter(t => {
+                        if (t.units && t.units.length > 0 && t.units[0].owner !== this.playerId) return false;
+                        if (t.isBase) return t.baseOwner === this.playerId && (!t.units || t.units.length < 3);
+                        if (t.isCity) return t.owner === this.playerId && (!t.units || t.units.length < 3);
+                        return false;
+                    }).filter(c => Utils.hexDistance(c.q, c.r, enemyBase.q, enemyBase.r) <= nextBand);
+                    if (nextFiltered.length > 0) {
+                        iterCities = nextFiltered;
+                        if (isLoanWave) console.log(`  [逐波#${iterationCount}] 前线${distanceBands[bandIndex-1]}格满员，扩展到${nextBand}格(${iterCities.length}城)`);
+                    }
+                    bandIndex++;
+                }
+            }
+            if (iterCities.length === 0) break;
+            
+            // 重新计算威胁分并排序
+            const iterThreatScores = new Map();
+            for (const city of iterCities) {
+                let ts = 0;
+                for (const enemy of enemies) {
+                    const et = this.getUnitTile(enemy);
+                    if (!et) continue;
+                    const d = Utils.hexDistance(city.q, city.r, et.q, et.r);
+                    if (d <= 4) ts += 35 / Math.max(1, d);
+                }
+                iterThreatScores.set(city, ts);
+            }
+            iterCities.sort((a, b) => {
+                if (a.isBase && !b.isBase) return 1;
+                if (!a.isBase && b.isBase) return -1;
+                const ta = iterThreatScores.get(a) || 0;
+                const tb = iterThreatScores.get(b) || 0;
+                if (ta > 20 || tb > 20) return tb - ta;
+                if (enemyBase) {
+                    return Utils.hexDistance(a.q, a.r, enemyBase.q, enemyBase.r) - Utils.hexDistance(b.q, b.r, enemyBase.q, enemyBase.r);
+                }
+                return 0;
+            });
+            
+            const iterPlan = this.calculateRecruitPlan(player, priorities, iterCities, strategicContext, enemyStackInfo, iterThreatScores, frontlineCenter, talentReserve);
+            if (iterPlan.length === 0) {
+                // 当前距离带无招募产出，尝试下一带
+                if (bandIndex + 1 < distanceBands.length) {
+                    bandIndex++;
+                    continue;
+                }
+                break;
+            }
+            
+            const recruitedAny = await executeRecruitPass(iterPlan);
+            if (!recruitedAny) {
+                if (bandIndex + 1 < distanceBands.length) {
+                    bandIndex++;
+                    continue;
+                }
+                break;
+            }
+            
+            // 移动新招募单位以腾出空间 → 下一波前线城市又有空位
             try {
-                console.log('  → 立即处理新招募单位（本回合）');
+                console.log(`  → [逐波#${iterationCount}] 调度新单位释放前线城市空间`);
                 await this.handleRemainingUnits(strategicContext);
             } catch (e) {
-                console.warn('处理新招募单位时出错', e);
+                console.warn('逐波招募处理单位出错', e);
             }
+            
+            // 每成功一波后推进到下一距离带（前线推进后更多城市变"前沿"）
+            if (bandIndex + 1 < distanceBands.length) {
+                bandIndex++;
+                if (isLoanWave) console.log(`  [逐波] 进入下一距离带 ≤${distanceBands[bandIndex]}格`);
+            }
+        }
+        
+        if (iterationCount > 0) {
+            console.log(`  [迭代招募] 完成${iterationCount}轮招募→移动→再招募循环`);
         }
     }
     
@@ -5494,46 +8390,64 @@ class AdvancedAI {
      * 计算招募计划 - 根据当前兵种组成平衡招募
      * 【改进】后期金钱充裕时大量招募
      */
-    calculateRecruitPlan(player, priorities, cities, strategicContext, enemyStackInfo = null, cityThreatScores = null, frontlineCenter = null) {
+    calculateRecruitPlan(player, priorities, cities, strategicContext, enemyStackInfo = null, cityThreatScores = null, frontlineCenter = null, talentReserve = 0) {
         const plan = [];
-        let remainingGold = player.money;
+        let remainingGold = player.money - talentReserve; // 扣除预留天赋升级金
         
-        // 单位成本
-        const unitCosts = {
-            INFANTRY: 100,
-            TANK: 300,
-            HEAVY_TANK: 500,
-            ARTILLERY: 250,
-            FIGHTER: 400,
-            BOMBER: 600
-        };
+        // 单位成本（使用玩家天赋调整后的费用）
+        const getUnitCost = (type) => player.getUnitCost(type);
         
         // 统计当前兵种数量
         const currentUnits = {};
         const myUnits = this.game.players[this.playerId].units;
-        for (const type of Object.keys(unitCosts)) {
+        const allUnitTypes = Object.keys(CONFIG.UNIT_TYPES);
+        for (const type of allUnitTypes) {
             currentUnits[type] = myUnits.filter(u => u.type === type).length;
         }
+        // ===== 【驻守不计入上限】驻守步兵不计入上限：扣除已有驻守数 + 按缺口上浮上限 =====
+        let garrisonInfantryCount = 0;
+        let garrisonInfantryDeficit = 0;
+        try {
+            const myCities = this.game.map.tiles.filter(t =>
+                (t.isCity || t.isBase) && t.owner === this.playerId
+            );
+            for (const city of myCities) {
+                const infantryOnCity = city.units
+                    ? city.units.filter(u => u.type === 'INFANTRY' && u.owner === this.playerId).length
+                    : 0;
+                garrisonInfantryCount += Math.min(infantryOnCity, 2);
+                if (infantryOnCity < 2) garrisonInfantryDeficit += (2 - infantryOnCity);
+            }
+        } catch (e) {}
+        // 已有驻守从计数中扣除（不计入上限） + 缺口上浮上限
+        // 注：不再从计数中扣除驻守步兵，直接用总步兵数硬顶15（驻守招募由独立通道处理，不计入此上限）
         const totalUnits = myUnits.length;
+        const turnNumber = this.game.turnNumber || this.game.turn || 0;
+        const isMidLateGame = turnNumber >= 6;
         
         // 找到基地（用于招募空军）
         const myBase = cities.find(c => c.isBase);
-        // 找到前线城市（非基地）
-        const frontlineCities = cities.filter(c => !c.isBase);
+        // 找到前线城市（非基地），如果为空则使用所有城市
+        let frontlineCities = cities.filter(c => !c.isBase);
+        if (frontlineCities.length === 0) frontlineCities = cities;
 
         // ========== 计算每个城市的招募权重（先算权重，再按权重招募） ==========
         const cityWeights = new Map();
         for (const city of cities) {
             const threat = cityThreatScores && cityThreatScores.has(city) ? cityThreatScores.get(city) : 0;
-            const w = this.getRecruitmentWeight(city, strategicContext, frontlineCenter, threat);
+            const w = this.getRecruitmentWeight(city, strategicContext, frontlineCenter, threat, strategicContext.target);
             cityWeights.set(city, w);
         }
 
-        // 只保留权重大于最小阈值的城市，按权重降序
-        const weightedCities = cities.filter(c => (cityWeights.get(c) || 0) >= RECRUITMENT_WEIGHT.MIN_WEIGHT)
-                                     .sort((a, b) => (cityWeights.get(b) || 0) - (cityWeights.get(a) || 0));
-        // 如果没有城市通过权重筛选，回退到原先的前线城市列表
-        const recruitCandidateCities = weightedCities.length > 0 ? weightedCities : frontlineCities;
+        // 按权重降序排列（所有权重有效的城市，不排除低权重城市）
+        const weightedCities = [...cities]
+            .sort((a, b) => (cityWeights.get(b) || 0) - (cityWeights.get(a) || 0));
+        // 首选：非满员的高权重城市；回退：任何非满员城市
+        const recruitCandidateCities = weightedCities.filter(c => !c.units || c.units.length < 3);
+        if (recruitCandidateCities.length === 0) {
+            // 所有城市都满员 → 尝试找将军或输出诊断
+            console.log(`  [招募] 所有${cities.length}个城市已满员(3单位/城)，无法招募`);
+        }
         
         // 统一经济分层
         const ECONOMY = {
@@ -5544,67 +8458,113 @@ class AdvancedAI {
         };
         const hasEconomyAdvantage = strategicContext.context && strategicContext.context.economyAdvantage;
         
-        // 根据经济情况调整最大单位数
+        // 根据经济情况调整最大单位数（更宽松的上限）
+        // 【改进】劣势方/防守方放宽上限，避免摆烂
+        const isLosingForCap = strategicContext.mode === 'DEFEND' || (strategicContext.context && strategicContext.context.economyDisadvantage);
+        const isLoanAggression = this._loanAggressionTurns > 0;  // 贷款反攻窗口
         const getMaxCount = (unitType) => {
-            // 【修改】调整各单位上限
             let base;
             switch (unitType) {
-                case 'INFANTRY': base = 8; break;
-                case 'TANK': base = 4; break;
-                case 'HEAVY_TANK': base = 3; break;
-                case 'FIGHTER': base = 2; break;
-                case 'BOMBER': base = 2; break;
-                case 'ARTILLERY': base = 3; break;
-                default: base = 3;
+                case 'INFANTRY': base = 15; break;
+                case 'TANK': base = 12; break;
+                case 'HEAVY_TANK': base = 8; break;
+                case 'FIGHTER': base = 6; break;
+                case 'BOMBER': base = 6; break;
+                case 'ARTILLERY': base = 12; break;
+                case 'LIGHT_ARTILLERY': base = 8; break;
+                case 'HOWITZER': base = 6; break;
+                case 'COMMANDO': base = isMidLateGame ? 14 : 8; break;
+                case 'SUPPLY_TRUCK': base = 8; break; // 补给车后期可多招
+                default: base = 6;
             }
-            if (ECONOMY.VERY_RICH) base += 1;
-            else if (ECONOMY.RICH) base += 1;
+            if (isLosingForCap) base += 3;       // 劣势方大幅放宽
+            else if (ECONOMY.VERY_RICH) base += 4;
+            else if (ECONOMY.RICH) base += 2;
+            else if (ECONOMY.OK) base += 1;
+            if (isLoanAggression) base += 6;     // 贷款反攻窗口：大幅放宽上限，全力暴兵
             return base;
         };
         
         // ========== 【改进】针对敌军堆叠：优先重坦和坦克，而非轰炸机 ==========
+        // 辅助：找能招募指定类型且非满员的城市（设施校验）
+        const canRecruitAt = (cityList, unitType) => cityList.find(c => {
+            if (c.units && c.units.length >= 3) return false;
+            // 世界事件禁运
+            if (player._recruitBlockList && player._recruitBlockTurns > 0 && player._recruitBlockList.includes(unitType)) return false;
+            if (c.isBase) return true;
+            return c.cityType && CONFIG.CITY_CONFIG[c.cityType] && CONFIG.CITY_CONFIG[c.cityType].options.includes(unitType);
+        });
+        const findNonFullCity = (cityList) => cityList.find(c => !c.units || c.units.length < 3);
+        
         if (enemyStackInfo && enemyStackInfo.hasHeavyStacking) {
-            // 重度堆叠：优先重坦克扛线，同时优先补充轰炸机以进行AOE清除，再补坦克
-            if (remainingGold >= unitCosts.HEAVY_TANK && currentUnits.HEAVY_TANK < getMaxCount('HEAVY_TANK') && frontlineCities.length > 0) {
+            // 重度堆叠：优先重坦克扛线，同时补充AOE单位（榴弹炮/轰炸机同级），再补坦克
+            const htCity = canRecruitAt(frontlineCities, 'HEAVY_TANK') || canRecruitAt(cities, 'HEAVY_TANK');
+            if (remainingGold >= getUnitCost('HEAVY_TANK') && currentUnits.HEAVY_TANK < getMaxCount('HEAVY_TANK') && htCity) {
                 plan.push({
                     unitType: 'HEAVY_TANK',
-                    city: frontlineCities[0],
-                    cost: unitCosts.HEAVY_TANK,
+                    city: htCity,
+                    cost: getUnitCost('HEAVY_TANK'),
                     reason: `对抗敌军堆叠(${enemyStackInfo.maxStackCount}单位/格)`
                 });
-                remainingGold -= unitCosts.HEAVY_TANK;
+                remainingGold -= getUnitCost('HEAVY_TANK');
             }
-            // 优先招募轰炸机用于AOE打击（如果有基地可招募）
-            if (remainingGold >= unitCosts.BOMBER && currentUnits.BOMBER < getMaxCount('BOMBER') && myBase) {
+            // AOE清场：榴弹炮(6格溅射)与轰炸机(同格溅射)同级，视可招募城市而定
+            let aoeRecruited = false;
+            const howCityForStack = canRecruitAt(frontlineCities, 'HOWITZER') || canRecruitAt(cities, 'HOWITZER');
+            const bomberBaseForStack = myBase && (!myBase.units || myBase.units.length < 3);
+            // 榴弹炮优先（6格溅射 > 同格溅射，且不限于基地招募）
+            if (!aoeRecruited && remainingGold >= getUnitCost('HOWITZER') && currentUnits.HOWITZER < getMaxCount('HOWITZER') && howCityForStack) {
+                plan.push({
+                    unitType: 'HOWITZER',
+                    city: howCityForStack,
+                    cost: getUnitCost('HOWITZER'),
+                    reason: `榴弹6格溅射清场堆叠敌军`
+                });
+                remainingGold -= getUnitCost('HOWITZER');
+                aoeRecruited = true;
+            }
+            // 轰炸机作为备选AOE（如果榴弹炮不可用或金够再来一架）
+            if (remainingGold >= getUnitCost('BOMBER') && currentUnits.BOMBER < getMaxCount('BOMBER') && bomberBaseForStack) {
                 plan.push({
                     unitType: 'BOMBER',
                     city: myBase,
-                    cost: unitCosts.BOMBER,
+                    cost: getUnitCost('BOMBER'),
                     reason: `AOE打击堆叠敌军`
                 });
-                remainingGold -= unitCosts.BOMBER;
+                remainingGold -= getUnitCost('BOMBER');
             }
-            // 然后补充常规坦克作为辅助
-            if (remainingGold >= unitCosts.TANK && currentUnits.TANK < getMaxCount('TANK') && frontlineCities.length > 0) {
-                const city = frontlineCities.length > 1 ? frontlineCities[1] : frontlineCities[0];
+            // 然后补充常规坦克作为辅助（找能招坦克的城：工业或基地）
+            const tankCity = canRecruitAt(frontlineCities, 'TANK') || canRecruitAt(cities, 'TANK');
+            if (remainingGold >= getUnitCost('TANK') && currentUnits.TANK < getMaxCount('TANK') && tankCity) {
                 plan.push({
                     unitType: 'TANK',
-                    city: city,
-                    cost: unitCosts.TANK,
+                    city: tankCity,
+                    cost: getUnitCost('TANK'),
                     reason: `对抗敌军堆叠`
                 });
-                remainingGold -= unitCosts.TANK;
+                remainingGold -= getUnitCost('TANK');
             }
         } else if (enemyStackInfo && enemyStackInfo.hasMediumStacking) {
-            // 中度堆叠：优先招募重坦或坦克
-            if (remainingGold >= unitCosts.HEAVY_TANK && currentUnits.HEAVY_TANK < getMaxCount('HEAVY_TANK') && frontlineCities.length > 0) {
+            // 中度堆叠：优先招募重坦或坦克，有余钱补榴弹炮AOE
+            const htCity2 = canRecruitAt(frontlineCities, 'HEAVY_TANK') || canRecruitAt(cities, 'HEAVY_TANK');
+            if (remainingGold >= getUnitCost('HEAVY_TANK') && currentUnits.HEAVY_TANK < getMaxCount('HEAVY_TANK') && htCity2) {
                 plan.push({
                     unitType: 'HEAVY_TANK',
-                    city: frontlineCities[0],
-                    cost: unitCosts.HEAVY_TANK,
+                    city: htCity2,
+                    cost: getUnitCost('HEAVY_TANK'),
                     reason: `应对敌军堆叠`
                 });
-                remainingGold -= unitCosts.HEAVY_TANK;
+                remainingGold -= getUnitCost('HEAVY_TANK');
+            }
+            const howCityMed = canRecruitAt(frontlineCities, 'HOWITZER') || canRecruitAt(cities, 'HOWITZER');
+            if (remainingGold >= getUnitCost('HOWITZER') && currentUnits.HOWITZER < getMaxCount('HOWITZER') && howCityMed) {
+                plan.push({
+                    unitType: 'HOWITZER',
+                    city: howCityMed,
+                    cost: getUnitCost('HOWITZER'),
+                    reason: `榴弹溅射清除中度堆叠`
+                });
+                remainingGold -= getUnitCost('HOWITZER');
             }
         }
         
@@ -5613,26 +8573,264 @@ class AdvancedAI {
         
         // 计算每种兵种的缺口（目标比例 - 当前比例）
         const gaps = {};
+
+        // 态势分析：用于智能调节招募
+        const enemyUnits = this.game.players[1 - this.playerId].units;
+        const enemyCounts = {};
+        for (const t of Object.keys(CONFIG.UNIT_TYPES)) {
+            enemyCounts[t] = enemyUnits.filter(u => u.type === t).length;
+        }
+        const hasAirport = cities.some(c => c.cityType === 'airport' || c.isBase);
+        const hasIndustrial = cities.some(c => c.cityType === 'industrial' || c.isBase);
+        const isLosing = strategicContext.mode === 'DEFEND' || (strategicContext.context && strategicContext.context.economyDisadvantage);
+        const isWinning = (strategicContext.context && strategicContext.context.economyAdvantage) || strategicContext.mode === 'PRESSURE';
+
         for (const [type, priority] of Object.entries(priorities)) {
             let targetRatio = priority;
-            // 提高步兵目标比重，确保系统更倾向补充步兵
+
+            // ===== 局势智能调节（优先于人格偏好） =====
+
+            // 步兵永远有保底需求
             if (type === 'INFANTRY') targetRatio *= 1.3;
-            // 【修改】调整兵种优先级
-            if (type === 'BOMBER') targetRatio *= 1.2;   // 调整：提高轰炸机倍数
+            if (type === 'BOMBER') targetRatio *= 1.2;
             if (type === 'TANK') targetRatio *= 1.1;
             if (type === 'HEAVY_TANK') targetRatio *= 1.3;
-            if (type === 'FIGHTER') targetRatio *= 1.0;
-            // 防守时进一步调整
+
+            // 海战模式：海军权重全面超越陆军，压制陆地兵种需求
+            if (this.game && this.game.gameMode === 'naval') {
+                if (type === 'DESTROYER') targetRatio *= 2.0;
+                if (type === 'CRUISER') targetRatio *= 2.0;
+                if (type === 'BATTLESHIP') targetRatio *= 2.2;
+                if (type === 'CARRIER') targetRatio *= 2.0;
+                // 陆地兵种在群岛地图上用途有限，大幅压制
+                if (type === 'INFANTRY') targetRatio *= 0.4;
+                if (type === 'TANK') targetRatio *= 0.35;
+                if (type === 'HEAVY_TANK') targetRatio *= 0.35;
+                if (type === 'SUPPLY_TRUCK') targetRatio *= 0.3;
+                if (type === 'ARTILLERY') targetRatio *= 0.5;
+                if (type === 'LIGHT_ARTILLERY') targetRatio *= 0.5;
+                if (type === 'HOWITZER') targetRatio *= 0.55;
+            }
+
+            // 劣势方：强制提升步兵/火炮比重，确保有防守兵力
+            if (isLosing) {
+                if (type === 'INFANTRY') targetRatio *= 1.5;
+                if (type === 'ARTILLERY') targetRatio *= 1.3;
+                if (type === 'LIGHT_ARTILLERY') targetRatio *= 1.1;
+                if (type === 'HOWITZER') targetRatio *= 1.2;
+                if (type === 'HEAVY_TANK') targetRatio *= 1.2;
+                if (type === 'SUPPLY_TRUCK') targetRatio *= 1.0;
+                if (type === 'DESTROYER') targetRatio *= (this.game && this.game.gameMode === 'naval') ? 2.0 : 1.3;
+                if (type === 'CRUISER') targetRatio *= (this.game && this.game.gameMode === 'naval') ? 1.8 : 1.0;
+            }
+
+            // 优势方：可以投资昂贵单位
+            if (isWinning) {
+                if (type === 'BOMBER') targetRatio *= 1.2;
+                if (type === 'HEAVY_TANK') targetRatio *= 1.1;
+                if (type === 'HOWITZER') targetRatio *= 1.15;
+                if (type === 'SUPPLY_TRUCK') targetRatio *= 1.5;
+                if (type === 'BATTLESHIP') targetRatio *= (this.game && this.game.gameMode === 'naval') ? 2.5 : 1.5;
+                if (type === 'CARRIER') targetRatio *= (this.game && this.game.gameMode === 'naval') ? 2.2 : 1.4;
+                if ((this.game && this.game.gameMode === 'naval') && type === 'DESTROYER') targetRatio *= 1.5;
+                if ((this.game && this.game.gameMode === 'naval') && type === 'CRUISER') targetRatio *= 1.5;
+            }
+
+            // 防守时调整
             if (isDefending) {
                 if (type === 'ARTILLERY') targetRatio *= 1.2;
+                if (type === 'HOWITZER') targetRatio *= 1.3;
                 if (type === 'INFANTRY') targetRatio *= 1.15;
                 if (type === 'TANK') targetRatio *= 1.0;
                 if (type === 'HEAVY_TANK') targetRatio *= 1.1;
+                if (type === 'SUPPLY_TRUCK') targetRatio *= 1.0; // 防守被动，补给车续航不如进攻时必要
             }
+
+            // ===== 反制招募：根据敌方兵种调整 =====
+            // 敌方多坦克 → 我方需要反坦克炮 / 重坦 / 榴弹炮
+            if (enemyCounts.TANK + enemyCounts.HEAVY_TANK >= 3) {
+                if (type === 'ARTILLERY') targetRatio *= 1.4;     // 反坦克炮克制坦克
+                if (type === 'HOWITZER') targetRatio *= 1.25;    // 榴弹炮溅射对装甲集群有效
+                if (type === 'HEAVY_TANK') targetRatio *= 1.2;    // 重坦对位
+            }
+            // 敌方多空军 → 我方需要战斗机拦截
+            if (enemyCounts.FIGHTER + enemyCounts.BOMBER >= 2) {
+                if (type === 'FIGHTER') targetRatio *= 1.8;
+                if (type === 'ARTILLERY') targetRatio *= 0.7;     // 火炮怕空军，少招
+                if (type === 'HOWITZER') targetRatio *= 0.6;      // 榴弹炮也极怕空军，更脆
+            }
+            // 敌方多火炮 → 我方需要步兵/坦克冲锋
+            if (enemyCounts.ARTILLERY + enemyCounts.LIGHT_ARTILLERY + enemyCounts.HOWITZER >= 3) {
+                if (type === 'TANK') targetRatio *= 1.5;
+                if (type === 'HEAVY_TANK') targetRatio *= 1.3;
+                if (type === 'INFANTRY') targetRatio *= 1.3;
+                if (type === 'FIGHTER') targetRatio *= 1.4;
+            }
+            // 敌军人海（大量步兵）→ 需要坦克碾压 + 轰炸机AOE + 榴弹炮溅射
+            if (enemyCounts.INFANTRY >= 5) {
+                if (type === 'TANK') targetRatio *= 1.5;
+                if (type === 'BOMBER') targetRatio *= 1.5;
+                if (type === 'HOWITZER') targetRatio *= 1.4;      // 6格溅射对人海极有效
+                if (type === 'HEAVY_TANK') targetRatio *= 1.2;
+            }
+            // 敌方轰炸机多 → 急需战斗机 + 分散站位
+            if (enemyCounts.BOMBER >= 2) {
+                if (type === 'FIGHTER') targetRatio *= 2.0;
+                if (type === 'ARTILLERY') targetRatio *= 0.5;     // 极怕轰炸机
+                if (type === 'LIGHT_ARTILLERY') targetRatio *= 0.5;
+                if (type === 'HOWITZER') targetRatio *= 0.5;      // 榴弹炮同样脆弱
+            }
+
+            // ===== 可用城市类型限制 =====
+            // 没有机场/基地时，空军招募受限（只能从基地招）
+            if (!hasAirport && (type === 'FIGHTER' || type === 'BOMBER')) {
+                targetRatio *= 0.3;  // 大幅降低偏重，只有基地能招
+            }
+            // 没有工业/基地时，坦克招募受限
+            if (!hasIndustrial && (type === 'TANK' || type === 'HEAVY_TANK')) {
+                targetRatio *= 0.4;
+            }
+
+            // ===== 天赋加成（有天赋才提升） =====
+            if (['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(type)) {
+                const armorLvl = player.talents.armor || 0;
+                if (armorLvl >= 1) targetRatio *= (1 + armorLvl * 0.15);
+            }
+            if (['ARTILLERY', 'LIGHT_ARTILLERY', 'HOWITZER'].includes(type)) {
+                const artyLvl = player.talents.artillery || 0;
+                if (artyLvl >= 1) targetRatio *= (1 + artyLvl * 0.12);
+            }
+            if (['FIGHTER', 'BOMBER'].includes(type)) {
+                const airLvl = player.talents.aviation || 0;
+                if (airLvl >= 1) targetRatio *= (1 + airLvl * 0.15);
+            }
+            if (type === 'INFANTRY' || type === 'COMMANDO') {
+                const infLvl = player.talents.infantry || 0;
+                if (infLvl >= 1) targetRatio *= (1 + infLvl * 0.10);
+            }
+
+            // ===== 人格偏好（局势调节后叠加，但设上限） =====
+            const persona2 = this.getPersona();
+            if (persona2 && persona2.recruitBias && persona2.recruitBias[type]) {
+                const rawBias = persona2.recruitBias[type];
+                // 局势不利时，抑制人格偏好（不能固执于不合适的兵种）
+                let appliedBias = rawBias;
+                if (isLosing && rawBias > 1.5 && type !== 'INFANTRY') {
+                    appliedBias = 1 + (rawBias - 1) * 0.4; // 劣势时削弱非步兵的人格偏好
+                }
+                // 没有对应招募设施时削弱偏好
+                if (!hasAirport && (type === 'FIGHTER' || type === 'BOMBER') && rawBias > 1.0) {
+                    appliedBias = Math.min(rawBias, 1.2);
+                }
+                if (!hasIndustrial && (type === 'TANK' || type === 'HEAVY_TANK') && rawBias > 1.0) {
+                    appliedBias = Math.min(rawBias, 1.2);
+                }
+                targetRatio *= appliedBias;
+            }
+
+            // ===== 【强制驻防加成】计算城市步兵驻防缺口，按需招募 =====
+            if (type === 'INFANTRY') {
+                let garrisonDeficit = 0;
+                try {
+                    const myCities = this.game.map.tiles.filter(t =>
+                        (t.isCity || t.isBase) && t.owner === this.playerId
+                    );
+                    for (const city of myCities) {
+                        const infantryOnCity = city.units
+                            ? city.units.filter(u => u.type === 'INFANTRY' && u.owner === this.playerId).length
+                            : 0;
+                        if (infantryOnCity < 2) {
+                            garrisonDeficit += (2 - infantryOnCity);
+                        }
+                    }
+                } catch (e) {}
+                if (garrisonDeficit > 0) {
+                    const garrisonBoost = Math.min(3.0, 1.0 + garrisonDeficit * 0.4);
+                    targetRatio *= garrisonBoost;
+                }
+            }
+
             const currentRatio = totalUnits > 0 ? currentUnits[type] / totalUnits : 0;
             gaps[type] = targetRatio - currentRatio;
         }
-        
+
+        // ===== 特种兵缺口修正 =====
+        // 中后期金钱充裕时提升特种兵权重（隐匿暗杀+突袭占城）
+        const enemyFragileCount = enemyCounts.ARTILLERY + enemyCounts.LIGHT_ARTILLERY + enemyCounts.BOMBER + enemyCounts.FIGHTER;
+        // 确保 gaps 中存在 COMMANDO 条目
+        if (gaps.COMMANDO === undefined) {
+            const commandoRatio = currentUnits.COMMANDO ? currentUnits.COMMANDO / Math.max(1, totalUnits) : 0;
+            gaps.COMMANDO = 0.08 - commandoRatio; // 默认 8% 目标比例
+        }
+        // 确保 gaps 中存在 SUPPLY_TRUCK 条目
+        if (gaps.SUPPLY_TRUCK === undefined) {
+            const truckRatio = currentUnits.SUPPLY_TRUCK ? currentUnits.SUPPLY_TRUCK / Math.max(1, totalUnits) : 0;
+            gaps.SUPPLY_TRUCK = 0.20 - truckRatio; // 默认 20% 目标比例
+        }
+        // 中后期金钱充裕 → 大量取代步兵生态位
+        if (isMidLateGame && (ECONOMY.RICH || ECONOMY.VERY_RICH)) {
+            // 步兵天赋等级越高，特种兵越强（共享天赋树）
+            const infLvl = player.talents.infantry || 0;
+            const commandoBoost = 0.12 + infLvl * 0.06; // Lv0: +12%, Lv1: +18%, Lv2: +24%, Lv3: +30%
+            gaps.COMMANDO += commandoBoost;
+            if (gaps.INFANTRY !== undefined && gaps.INFANTRY > 0) {
+                gaps.INFANTRY = Math.max(0, gaps.INFANTRY - 0.15 - infLvl * 0.05); // 天赋越高越不需要步兵
+            }
+        }
+        // 中期交战期（4-8回合）：特种兵能力显著优于步兵
+        if (turnNumber >= 4 && turnNumber <= 10 && !isLosing) {
+            gaps.COMMANDO += 0.08;
+        }
+        // 贷款反攻窗口：特种兵是突袭主力，大幅提升权重
+        if (isLoanAggression) {
+            gaps.COMMANDO += 0.20; // 贷款暴兵期间特种兵权重猛增
+            if (gaps.INFANTRY !== undefined && gaps.INFANTRY > 0) {
+                gaps.INFANTRY = Math.max(0, gaps.INFANTRY - 0.15); // 进一步压制步兵
+            }
+        }
+        // 人格权重：指挥官对特种兵的偏好程度
+        const personaCfg = this.getPersona();
+        const commandoWt = personaCfg ? (personaCfg.commandoWeight || 1.0) : 1.0;
+        if (commandoWt !== 1.0 && gaps.COMMANDO !== undefined) {
+            gaps.COMMANDO *= commandoWt;
+        }
+        // 敌方坦克多 → 特种兵隐匿16攻可重创坦克（20血），值得出
+        if (enemyCounts.TANK + enemyCounts.HEAVY_TANK >= 3 && isMidLateGame) {
+            gaps.COMMANDO += 0.06;
+        }
+        // 劣势不降权：隐匿暗杀高价值单位是翻盘关键
+        // 贷款反攻窗口：特种兵是突袭主力，大幅提升权重
+        if (isLoanAggression) {
+            gaps.COMMANDO += 0.20; // 贷款暴兵期间特种兵权重猛增
+            if (gaps.INFANTRY !== undefined && gaps.INFANTRY > 0) {
+                gaps.INFANTRY = Math.max(0, gaps.INFANTRY - 0.15); // 进一步压制步兵
+            }
+        }
+
+        // ===== 友军聚集/堆叠检测：提升补给车优先级 =====
+        // 补给车的范围回血在友军聚集时价值极高
+        if (gaps.SUPPLY_TRUCK !== undefined) {
+            const friendlyStackStats = new Map();
+            for (const u of myUnits) {
+                const t = this.getUnitTile(u);
+                if (!t) continue;
+                const key = `${t.q},${t.r}`;
+                friendlyStackStats.set(key, (friendlyStackStats.get(key) || 0) + 1);
+            }
+            let stackedTiles = 0;
+            let maxFriendlyStack = 0;
+            for (const count of friendlyStackStats.values()) {
+                if (count > maxFriendlyStack) maxFriendlyStack = count;
+                if (count >= 2) stackedTiles++;
+            }
+            // 友军聚集越多，补给车价值越高
+            if (maxFriendlyStack >= 3 || stackedTiles >= 2) {
+                const stackBoost = 0.15 + stackedTiles * 0.05 + (maxFriendlyStack >= 3 ? 0.10 : 0);
+                gaps.SUPPLY_TRUCK += Math.min(stackBoost, 0.35);
+                console.log(`  [补给车] 检测到友军聚集(${stackedTiles}个堆叠格, 最大${maxFriendlyStack}单位/格)，补给车缺口 +${Math.min(stackBoost, 0.35).toFixed(2)} → ${gaps.SUPPLY_TRUCK.toFixed(3)}`);
+            }
+        }
+
         // 按缺口大小排序，优先补充缺口最大的兵种
         let sortedTypes = Object.keys(gaps).sort((a, b) => gaps[b] - gaps[a]);
         
@@ -5644,27 +8842,39 @@ class AdvancedAI {
         
         // 检查是否急需步兵（占领需求）
         const needsInfantry = this.checkInfantryNeed(strategicContext);
-        if (needsInfantry && remainingGold >= unitCosts.INFANTRY && frontlineCities.length > 0) {
-            // 步兵优先在前线城市招募
-            plan.push({
-                unitType: 'INFANTRY',
-                city: frontlineCities[0],
-                cost: unitCosts.INFANTRY,
-                reason: '占领需求'
-            });
-            remainingGold -= unitCosts.INFANTRY;
+        if (needsInfantry && remainingGold >= getUnitCost('INFANTRY')) {
+            // 步兵优先在前线城市招募（找非满员城——所有城都能招步兵）
+            const infCity = findNonFullCity(frontlineCities) || findNonFullCity(cities);
+            if (infCity) {
+                plan.push({
+                    unitType: 'INFANTRY',
+                    city: infCity,
+                    cost: getUnitCost('INFANTRY'),
+                    reason: '占领需求'
+                });
+                remainingGold -= getUnitCost('INFANTRY');
+            }
         }
         
         // 按缺口招募其他单位，确保多样性
-        const recruitedTypes = new Set(plan.map(p => p.unitType));
+        // recruitedTypes 仅用于内部统计，不预填plan中已有的类型（预填会造成round1全阻塞）
+        const recruitedTypes = new Set();
         
         // 【改进】多轮招募 - 只要还有钱和城市空位就继续招募
         let recruitRound = 0;
-        const maxRounds = ECONOMY.VERY_RICH ? 4 : (ECONOMY.RICH ? 3 : 2);
-        // 每城每轮允许招募的上限（放宽原先限制）
-        const MAX_PER_CITY_PER_ROUND = 2;
+        let consecutiveEmpty = 0;
+        const maxRounds = ECONOMY.VERY_RICH ? 20 : (ECONOMY.RICH ? 14 : (ECONOMY.OK ? 8 : 5));
+        // 金币 dump 模式：钱太多时放宽限制；劣势方降低门槛
+        const GOLD_DUMP_THRESHOLD = 400;
+        const isGoldDump = remainingGold >= GOLD_DUMP_THRESHOLD || (isLosing && remainingGold >= 200);
 
-        while (remainingGold >= 100 && recruitRound < maxRounds) {
+        // 每城每轮允许招募的上限（放宽原先限制）
+        const MAX_PER_CITY_PER_ROUND = isGoldDump ? 8 : (ECONOMY.VERY_RICH ? 6 : 3);
+
+        // 【改进】劣势方/急需：最低可用金额降低，让AI有钱就花
+        const MIN_SPEND = isGoldDump ? 50 : (isLosing ? 50 : 50);
+
+        while (remainingGold >= MIN_SPEND && recruitRound < maxRounds) {
             recruitRound++;
             let recruitedThisRound = false;
             // 本轮每个城市已招募计数
@@ -5680,7 +8890,7 @@ class AdvancedAI {
                 const alreadyThisRound = recruitedCountThisRound.get(cityKey) || 0;
                 if ((city.units ? city.units.length : 0) + alreadyPlannedForCity + alreadyThisRound >= MAX_PER_CITY_PER_ROUND) continue;
                 
-                if (remainingGold < 100) break;
+                if (remainingGold < (isGoldDump ? 10 : 50)) break;
                 
                 // 根据城市权重决定允许招募的单位类型（权重越高允许越高级单位）
                 const weight = cityWeights.get(city) || 0;
@@ -5699,11 +8909,24 @@ class AdvancedAI {
                     nearestEnemyDist = Infinity;
                 }
 
+                // 城市类型限制检查
+                let cityAllowedUnits = ['INFANTRY', 'COMMANDO', 'ARTILLERY', 'LIGHT_ARTILLERY', 'HOWITZER', 'SUPPLY_TRUCK'];
+                if (city.cityType && CONFIG.CITY_CONFIG && CONFIG.CITY_CONFIG[city.cityType]) {
+                    cityAllowedUnits = CONFIG.CITY_CONFIG[city.cityType].options;
+                } else if (city.isBase) {
+                    cityAllowedUnits = ['INFANTRY', 'COMMANDO', 'TANK', 'HEAVY_TANK', 'ARTILLERY', 'LIGHT_ARTILLERY', 'HOWITZER', 'FIGHTER', 'BOMBER', 'SUPPLY_TRUCK'];
+                    if (this.game && this.game.gameMode === 'naval') {
+                        cityAllowedUnits.push('DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER');
+                    }
+                }
+
                 const allowedTypes = sortedTypes.filter(t => {
+                    if (!cityAllowedUnits.includes(t)) return false;
+
                     // 战斗机：允许在基地或前线城市招募
                     if (t === 'FIGHTER') return city.isBase || isFrontlineCity;
 
-                    // 轰炸机：允许在基地，或在前线但保持安全距离（例如至少6格）并且满足紧急阈值
+                    // 轰炸机：允许在基地，或在前线
                     if (t === 'BOMBER') {
                         // 允许在基地或前线城市招募轰炸机，不再依赖最近敌军距离
                         return weight >= RECRUITMENT_WEIGHT.MIN_WEIGHT;
@@ -5711,7 +8934,12 @@ class AdvancedAI {
 
                     if (t === 'HEAVY_TANK') return weight >= RECRUITMENT_WEIGHT.FRONTLINE_THRESHOLD;
 
-                    
+                    if (t === 'SUPPLY_TRUCK') {
+                        // 补给车优先前线招募，但后方也允许（可移动到前线）
+                        return true;
+                    }
+
+                    if (t === 'ARTILLERY') return true;
 
                     // 其他类型默认允许
                     return true;
@@ -5719,19 +8947,40 @@ class AdvancedAI {
 
                 for (const unitType of allowedTypes) {
                     
-                    const cost = unitCosts[unitType];
+                    const cost = getUnitCost(unitType);
                     if (remainingGold < cost) continue;
                     
-                    // 限制每个城市招募火炮数量，允许基地略多
+                    // 限制每个城市招募反坦克炮数量
                     if (unitType === 'ARTILLERY') {
                         const plannedArtForCity = plan.filter(p => p.city === city && p.unitType === 'ARTILLERY').length;
                         const cityArtLimit = city.isBase ? 2 : 1;
                         if (plannedArtForCity >= cityArtLimit) continue;
 
-                        // 全局火炮上限也生效
                         const plannedArtTotal = plan.filter(p => p.unitType === 'ARTILLERY').length;
                         const maxArtGlobal = getMaxCount('ARTILLERY');
                         if (currentUnits.ARTILLERY + plannedArtTotal >= maxArtGlobal) continue;
+                    }
+
+                    // 限制轻型火炮数量
+                    if (unitType === 'LIGHT_ARTILLERY') {
+                        const plannedLightForCity = plan.filter(p => p.city === city && p.unitType === 'LIGHT_ARTILLERY').length;
+                        const cityLightLimit = city.isBase ? 2 : 1;
+                        if (plannedLightForCity >= cityLightLimit) continue;
+
+                        const plannedLightTotal = plan.filter(p => p.unitType === 'LIGHT_ARTILLERY').length;
+                        const maxLightGlobal = getMaxCount('LIGHT_ARTILLERY');
+                        if (currentUnits.LIGHT_ARTILLERY + plannedLightTotal >= maxLightGlobal) continue;
+                    }
+
+                    // 限制榴弹炮数量（昂贵重炮，严格限制）
+                    if (unitType === 'HOWITZER') {
+                        const plannedHowForCity = plan.filter(p => p.city === city && p.unitType === 'HOWITZER').length;
+                        const cityHowLimit = 1;
+                        if (plannedHowForCity >= cityHowLimit) continue;
+
+                        const plannedHowTotal = plan.filter(p => p.unitType === 'HOWITZER').length;
+                        const maxHowGlobal = getMaxCount('HOWITZER');
+                        if (currentUnits.HOWITZER + plannedHowTotal >= maxHowGlobal) continue;
                     }
 
                     // 检查城市是否还有空位
@@ -5742,12 +8991,7 @@ class AdvancedAI {
                     // 检查单位数量上限
                     const plannedCount = plan.filter(p => p.unitType === unitType).length;
                     const maxCount = getMaxCount(unitType);
-                    if (currentUnits[unitType] + plannedCount >= maxCount) continue;
-                    
-                    // 第一轮严格多样性，后面轮次放宽
-                    if (recruitRound === 1) {
-                        if (recruitedTypes.has(unitType) && gaps[unitType] < 0.10) continue;
-                    }
+                    if (currentUnits[unitType] + plannedCount > maxCount) continue;
                     
                     plan.push({
                         unitType: unitType,
@@ -5765,58 +9009,55 @@ class AdvancedAI {
                 }
             }
             
-            // 基地招募空军 - 优先战斗机，轰炸机计划允许多至 getMaxCount('BOMBER')
-            if (myBase && remainingGold >= unitCosts.FIGHTER) {
-                const baseUnits = myBase.units ? myBase.units.length : 0;
-                const plannedForBase = plan.filter(p => p.city === myBase).length;
-                
-                if (baseUnits + plannedForBase < 3) {
-                    const plannedBombers = plan.filter(p => p.unitType === 'BOMBER').length;
-                    const plannedFighters = plan.filter(p => p.unitType === 'FIGHTER').length;
-                    
-                    // 【修改】战斗机优先级提高：只要敌人有任何空军或需要制空就招募
-                    const enemyHasAir = this.game.players[1 - this.playerId].units.some(u => ['BOMBER', 'FIGHTER'].includes(u.type));
-                    const needsFighter = currentUnits.FIGHTER + plannedFighters < getMaxCount('FIGHTER');
-                    const needsBomber = currentUnits.BOMBER + plannedBombers < getMaxCount('BOMBER');
-                    
-                    // 优先招募战斗机（无论敌人是否有空军）
-                    if (needsFighter && remainingGold >= unitCosts.FIGHTER) {
-                        plan.push({
-                            unitType: 'FIGHTER',
-                            city: myBase,
-                            cost: unitCosts.FIGHTER,
-                            reason: enemyHasAir ? '制空权' : '空中支援'
-                        });
-                        remainingGold -= unitCosts.FIGHTER;
-                        recruitedThisRound = true;
-                    } 
-                    // 轰炸机只有在没有的情况下才招募1个
-                    else if (needsBomber && remainingGold >= unitCosts.BOMBER) {
-                        plan.push({
-                            unitType: 'BOMBER',
-                            city: myBase,
-                            cost: unitCosts.BOMBER,
-                            reason: 'AOE打击'
-                        });
-                        remainingGold -= unitCosts.BOMBER;
-                        recruitedThisRound = true;
+            // 前线空军招募：优先在离敌人最近的机场招募，其次用基地
+            const airUnitTypes = [];
+            if (currentUnits.FIGHTER + plan.filter(p => p.unitType === 'FIGHTER').length < getMaxCount('FIGHTER') && remainingGold >= getUnitCost('FIGHTER')) {
+                const enemyHasAir = this.game.players[1 - this.playerId].units.some(u => ['BOMBER', 'FIGHTER'].includes(u.type));
+                airUnitTypes.push({ type: 'FIGHTER', cost: getUnitCost('FIGHTER'), reason: enemyHasAir ? '制空权' : '空中支援' });
+            }
+            if (currentUnits.BOMBER + plan.filter(p => p.unitType === 'BOMBER').length < getMaxCount('BOMBER') && remainingGold >= getUnitCost('BOMBER')) {
+                airUnitTypes.push({ type: 'BOMBER', cost: getUnitCost('BOMBER'), reason: 'AOE打击' });
+            }
+            
+            for (const airInfo of airUnitTypes) {
+                if (remainingGold < airInfo.cost) break;
+                // 找离敌军最近且有空间的前线机场或基地
+                let bestAirCity = null;
+                let bestAirDist = Infinity;
+                for (const city of cities) {
+                    const cu = city.units ? city.units.length : 0;
+                    const plannedHere = plan.filter(p => p.city === city).length;
+                    if (cu + plannedHere >= 3) continue;
+                    const allowed = city.cityType && CONFIG.CITY_CONFIG[city.cityType] ? CONFIG.CITY_CONFIG[city.cityType].options : [];
+                    if (!city.isBase && !allowed.includes(airInfo.type)) continue;
+                    if (!city.isBase && city.cityType !== 'airport') continue;
+                    // 计算该城到最近敌军的距离（越近越好）
+                    let minEnemyDist = Infinity;
+                    try {
+                        const enemies = this.game.players[1 - this.playerId].units;
+                        for (const e of enemies) {
+                            const et = this.getUnitTile(e);
+                            if (!et) continue;
+                            minEnemyDist = Math.min(minEnemyDist, Utils.hexDistance(city.q, city.r, et.q, et.r));
+                        }
+                    } catch (e) {}
+                    // 机场优于同等距离的基地（+0.5偏置）
+                    const adjustedDist = minEnemyDist + (city.isBase ? 0.5 : 0);
+                    if (adjustedDist < bestAirDist) {
+                        bestAirDist = adjustedDist;
+                        bestAirCity = city;
                     }
-                    // 【新增】如果战斗机和轰炸机都不需要，在基地招募重坦
-                    else if (remainingGold >= unitCosts.HEAVY_TANK && currentUnits.HEAVY_TANK + plan.filter(p => p.unitType === 'HEAVY_TANK').length < getMaxCount('HEAVY_TANK')) {
-                        plan.push({
-                            unitType: 'HEAVY_TANK',
-                            city: myBase,
-                            cost: unitCosts.HEAVY_TANK,
-                            reason: '基地防御'
-                        });
-                        remainingGold -= unitCosts.HEAVY_TANK;
-                        recruitedThisRound = true;
-                    }
+                }
+                if (bestAirCity) {
+                    plan.push({ unitType: airInfo.type, city: bestAirCity, cost: airInfo.cost, reason: airInfo.reason });
+                    remainingGold -= airInfo.cost;
+                    recruitedThisRound = true;
                 }
             }
             
-            // 如果这轮没有招募任何单位，停止循环
-            if (!recruitedThisRound) break;
+            // 连续2轮空则停止
+            consecutiveEmpty = recruitedThisRound ? 0 : consecutiveEmpty + 1;
+            if (consecutiveEmpty >= 2) break;
         }
         
         // 【新增】如果还剩很多钱，尝试在基地招募重型单位
@@ -5826,21 +9067,378 @@ class AdvancedAI {
             
             if (baseUnits + plannedForBase < 3) {
                 const plannedHeavy = plan.filter(p => p.unitType === 'HEAVY_TANK').length;
-                if (currentUnits.HEAVY_TANK + plannedHeavy < getMaxCount('HEAVY_TANK') && remainingGold >= unitCosts.HEAVY_TANK) {
+                if (currentUnits.HEAVY_TANK + plannedHeavy < getMaxCount('HEAVY_TANK') && remainingGold >= getUnitCost('HEAVY_TANK')) {
                     plan.push({
                         unitType: 'HEAVY_TANK',
                         city: myBase,
-                        cost: unitCosts.HEAVY_TANK,
+                        cost: getUnitCost('HEAVY_TANK'),
                         reason: '消耗剩余资金'
                     });
-                    remainingGold -= unitCosts.HEAVY_TANK;
+                    remainingGold -= getUnitCost('HEAVY_TANK');
+                }
+            }
+        }
+
+        // 【新增】富余资金强制消耗：有钱没处花时，无视上限招募步兵
+        if (remainingGold >= 600 && (plan.length === 0 || remainingGold >= 1200)) {
+            const INF_COST = getUnitCost('INFANTRY');
+            const ART_COST = getUnitCost('ARTILLERY');
+            for (const city of cities) {
+                if (remainingGold < INF_COST) break;
+                const cu = city.units ? city.units.length : 0;
+                const plannedHere = plan.filter(p => p.city === city).length;
+                const totalHere = cu + plannedHere;
+                if (totalHere >= 3) continue; // 含已计划的单位
+                // 尝试招募火炮
+                if (remainingGold >= ART_COST && city.cityType && CONFIG.CITY_CONFIG[city.cityType] && CONFIG.CITY_CONFIG[city.cityType].options.includes('ARTILLERY')) {
+                    const plannedArt = plan.filter(p => p.unitType === 'ARTILLERY').length;
+                    const artInCity = plan.filter(p => p.city === city && p.unitType === 'ARTILLERY').length;
+                    if (currentUnits.ARTILLERY + plannedArt < getMaxCount('ARTILLERY') && artInCity < 1 && totalHere + 1 <= 3) {
+                        plan.push({ unitType: 'ARTILLERY', city, cost: ART_COST, reason: '富余资金强征火炮' });
+                        remainingGold -= ART_COST;
+                        continue;
+                    }
+                }
+                // 最低兜底：步兵
+                const plannedInf = plan.filter(p => p.unitType === 'INFANTRY').length;
+                if (currentUnits.INFANTRY + plannedInf < getMaxCount('INFANTRY') && remainingGold >= INF_COST) {
+                    plan.push({ unitType: 'INFANTRY', city, cost: INF_COST, reason: '富余资金强征步兵' });
+                    remainingGold -= INF_COST;
                 }
             }
         }
         
-        console.log(`  招募计划: ${plan.length}个单位, 剩余金钱: ${remainingGold}`);
+        // 【新增】劣势方兜底：如果计划为空且有钱，强制在前线/基地招募步兵
+        if (plan.length === 0 && remainingGold >= getUnitCost('INFANTRY')) {
+            const isLosing2 = strategicContext.mode === 'DEFEND' || (strategicContext.context && strategicContext.context.economyDisadvantage);
+            if (isLosing2 || remainingGold >= 300) {
+                // 优先在有空位的城市招募
+                for (const city of cities) {
+                    const cityUnits = city.units ? city.units.length : 0;
+                    if (cityUnits >= 3) continue;
+                    // 即使超过上限也允许招募（劣势方破例）
+                    if (currentUnits.INFANTRY >= getMaxCount('INFANTRY') && !isLosing2) continue;
+                    plan.push({
+                        unitType: 'INFANTRY',
+                        city: city,
+                        cost: getUnitCost('INFANTRY'),
+                        reason: isLosing2 ? '劣势方紧急动员' : '消耗剩余资金'
+                    });
+                    remainingGold -= getUnitCost('INFANTRY');
+                    break;
+                }
+            }
+        }
+
+        if (plan.length === 0 && remainingGold >= 100) {
+            this._consecutiveNoSpendTurns++;
+            const fullCities = cities.filter(c => c.units && c.units.length >= 3).length;
+            const nonFullCities = cities.filter(c => !c.units || c.units.length < 3);
+            // 诊断：列出非满员城市及其可招兵种
+            const cityDetails = nonFullCities.map(c => {
+                const allowed = c.cityType && CONFIG.CITY_CONFIG[c.cityType] ? CONFIG.CITY_CONFIG[c.cityType].options.join(',') : (c.isBase ? '全兵种' : '?');
+                return `(${c.q},${c.r})${c.isBase?'基地':c.cityType||'?'}[${c.units?c.units.length:0}/3]可招:${allowed}`;
+            }).join('; ');
+            // 诊断：列出各兵种数量 vs 上限
+            const capDetails = Object.keys(CONFIG.UNIT_TYPES).map(t => {
+                const cnt = currentUnits[t] || 0;
+                const max = getMaxCount(t);
+                return `${t}:${cnt}/${max}`;
+            }).join(' ');
+            console.log(`  招募计划: 0个单位 | 剩余$${remainingGold} | 非满城市: ${cityDetails || '无'} | 兵种上限: ${capDetails}`);
+        } else {
+            if (plan.length > 0) this._consecutiveNoSpendTurns = 0;
+            console.log(`  招募计划: ${plan.length}个单位, 剩余金钱: $${remainingGold}`);
+        }
         
         return plan;
+    }
+    
+    // 评估并升级天赋（人格驱动 + 智能决策）
+    evaluateTalentUpgrade(strategicContext) {
+        const player = this.game.players[this.playerId];
+        if (!player) return;
+
+        // ====== 【士气急救】士气低迷时最高优先级升级演说天赋（有钱直接升，无视一切预算约束） ======
+        // 必须在所有return之前执行，包括贷款反攻、劣势、敌军压境等场景
+        const moraleLv = player.morale || 0;
+        const speechLvl = player.talents.speech || 0;
+        const speechCost = player.getTalentCost('speech');
+        if (moraleLv <= -30 && speechLvl < 3 && speechCost !== null && player.money >= speechCost) {
+            const result = player.upgradeTalent('speech');
+            if (result.success) {
+                console.log(`  [士气急救] 士气${moraleLv}，强制升级演说Lv${speechLvl}→Lv${result.newLevel}，花费$${result.cost}，剩余$${player.money}`);
+                return; // 士气急救本回合只升演说
+            }
+        }
+
+        if (this.game && this.game.gameMode === 'naval') {
+            console.log(`  [海战模式] talentUpgrade 检测到 naval mode, navyLv=${player.talents.navy || 0}, money=$${player.money}`);
+        }
+
+        // 贷款进攻窗口期间：绝不升级天赋，全力暴兵进攻
+        if (this._loanAggressionTurns > 0) {
+            console.log(`  [天赋] 贷款反攻窗口(剩余${this._loanAggressionTurns}回合)，暂停天赋升级全力暴兵`);
+            return;
+        }
+
+        const persona = this.getPersona();
+        if (!persona) return;
+
+        const turn = this.game.turnNumber || 1;
+
+        // ========== 1. 战略阶段检查：扩张/防守/均势时优先暴兵 ==========
+        const mode = strategicContext.mode || '';
+        const forceRatio = strategicContext.context ? (strategicContext.context.forceRatio || 1.0) : 1.0;
+
+        // 打破"攒几回合→一次花光"循环：连续2+回合未花钱且钱>1500，强制解锁
+        const isHoarding = this._consecutiveNoSpendTurns >= 2 && player.money >= 1500;
+        if (isHoarding) {
+            console.log(`  [天赋] 连续${this._consecutiveNoSpendTurns}回合未花钱(余额$${player.money})，强制解锁天赋评估`);
+        }
+        
+        // 防守模式：除非财富充裕（有翻盘资本），否则优先暴兵防守
+        // 例外：士气崩溃时演说天赋是救命稻草，允许升级
+        const moraleCrash = (player.morale || 0) <= -60 && (player.talents.speech || 0) < 3;
+        if (mode === 'DEFEND' && !isHoarding && !moraleCrash) {
+            // 检查是否有足够余钱投资永久性天赋（至少能买最便宜的 + 留足防守预算）
+            const cheapestCost = Math.min(...Object.values(CONFIG.TALENTS).map(t => t.costs[0] || 9999));
+            if (player.money < cheapestCost * 2.5) {
+                console.log(`  [天赋] 防守模式(余额$${player.money})，暂停天赋升级全力暴兵`);
+                return;
+            }
+            console.log(`  [天赋] 防守模式但余额充裕($${player.money})，允许天赋评估`);
+        }
+        if (moraleCrash && mode === 'DEFEND') {
+            console.log(`  [天赋] 防守模式但士气崩溃(${player.morale})，允许演说天赋急救`);
+        }
+        // 扩张模式：只允许升级经济天赋（有钱才能持续暴兵），其他天赋先靠边
+        if (mode === 'EXPAND') {
+            const neutralCities = this.game.map.tiles.filter(t => t.isCity && t.owner === null).length;
+            if (neutralCities > 0) {
+                console.log(`  [天赋] 扩张模式(${neutralCities}中立城)，只允许经济/演说天赋`);
+            }
+        }
+        // 均势（0.8-1.2军力比）：投资天赋需更谨慎
+        const isStalemate = forceRatio >= 0.8 && forceRatio < 1.2;
+        // 劣势：绝不升级天赋（除非长期攒钱）
+        if (forceRatio < 0.8 && !isHoarding) {
+            console.log(`  [天赋] 军力劣势(${forceRatio.toFixed(2)})，暂停天赋全力暴兵`);
+            return;
+        }
+        
+        // ========== 2. 紧急状态检查 ==========
+        const enemyPlayer = this.game.players[1 - this.playerId];
+        const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+        const enemyAtMyBase = myBase && myBase.units && myBase.units.some(u => u.owner !== this.playerId);
+        const myCityCount = this.game.map.tiles.filter(t =>
+            (t.isCity || t.isBase) && t.owner === this.playerId
+        ).length;
+        const enemyCityCount = this.game.map.tiles.filter(t =>
+            (t.isCity || t.isBase) && t.owner === (1 - this.playerId)
+        ).length;
+
+        // 敌军已攻入我方基地 → 紧急状态，不升级天赋
+        if (enemyAtMyBase) {
+            console.log(`  [天赋] 敌军在我方基地！暂停天赋升级，全力防守`);
+            return;
+        }
+        // 我方城市数落后超2倍 → 危机，优先暴兵
+        if (myCityCount > 0 && enemyCityCount > myCityCount * 2) {
+            console.log(`  [天赋] 城市数严重落后(${myCityCount}vs${enemyCityCount})，优先暴兵`);
+            return;
+        }
+
+        // ========== 2. 基础资格审查 ==========
+        const myUnits = this.game.players[this.playerId].units;
+        const reserveGold = player.getUnitCost('INFANTRY') * 2;
+        const availableGold = player.money - reserveGold;
+        if (availableGold < 200) return; // 需要至少 $500($300 保底 + $200 可支配)
+
+        // 统计各兵种数量
+        const unitCounts = {};
+        for (const t of Object.keys(CONFIG.UNIT_TYPES)) {
+            unitCounts[t] = myUnits.filter(u => u.type === t).length;
+        }
+        const totalUnits = myUnits.length || 1;
+
+        // ========== 3. 智能判断：是否有单位能受益于该天赋 ==========
+        const talentBenefitCheck = (talentId) => {
+            const appliesTo = CONFIG.TALENTS[talentId].appliesTo;
+            // 全局天赋（经济/演说）总是有收益
+            if (!appliesTo) return true;
+            // 海战模式：海军天赋总是有收益（Lv1解锁运输能力对所有陆军生效）
+            if (this.game && this.game.gameMode === 'naval' && talentId === 'navy') return true;
+            // 必须有至少1个对应类型的单位，且该单位还能行动
+            const matching = myUnits.filter(u => appliesTo.includes(u.type));
+            if (matching.length === 0) return false; // 没对应单位，纯浪费
+            // 如果单位数太少而天赋费用高，放弃
+            const cost = player.getTalentCost(talentId);
+            if (cost === null) return false;
+            if (matching.length === 1 && cost > 1200) return false; // 只有1个单位且天赋很贵
+            return true;
+        };
+
+        // ========== 4. 基于人格的天赋优先级列表 ==========
+        let talentPriority = [...persona.talentPriority];
+
+        // 世界支持度影响演说优先级（高支持→稳固软实力，低支持且重声望→急需挽回）
+        const worldSup = player.worldSupport || 0;
+        const worldBias = persona.worldEventBias || 0.4;
+        if (worldBias >= 0.5 && worldSup < -30 && talentPriority.includes('speech')) {
+            // 重声望人格在声望崩盘时，演说优先级大幅提前
+            talentPriority = ['speech', ...talentPriority.filter(t => t !== 'speech')];
+            console.log(`  [人格-世界] ${persona.name} 世界支持度${worldSup}，紧急提升演说优先级`);
+        } else if (worldBias < 0.35 && talentPriority.includes('speech') && talentPriority[0] !== 'speech') {
+            // 好战人格：世界支持度不重要，演说退到末位
+            const idx = talentPriority.indexOf('speech');
+            if (idx >= 0 && idx < talentPriority.length - 1) {
+                talentPriority.splice(idx, 1);
+                talentPriority.push('speech');
+            }
+        } else if (worldSup >= 50 && !talentPriority.includes('speech')) {
+            // 高支持度本身是战略资产，无论人格都应维护
+            talentPriority.push('speech');
+        }
+
+        // 士气崩溃急救：任何人格在士气崩溃(≤-60)时，演说天赋提到最高优先级
+        // 演说Lv3提供士气地板-60 + 负面减半，是崩溃局面下唯一救命稻草
+        if (moraleLv <= -60 && speechLvl < 3 && talentPriority.includes('speech') && talentPriority[0] !== 'speech') {
+            talentPriority = ['speech', ...talentPriority.filter(t => t !== 'speech')];
+            console.log(`  [士气急救] ${persona.name} 士气${moraleLv}崩溃，演说Lv${speechLvl}→紧急提升至最高优先级`);
+        }
+        // 士气动摇(-120以下)：即使会覆盖人格偏好也要强行升演说
+        if (moraleLv <= -120 && speechLvl < 3) {
+            if (!talentPriority.includes('speech')) talentPriority.unshift('speech');
+            if (talentPriority[0] !== 'speech') {
+                talentPriority = ['speech', ...talentPriority.filter(t => t !== 'speech')];
+            }
+            console.log(`  [士气急救] ${persona.name} 士气${moraleLv}严重崩溃，强制演说天赋最高优先级`);
+        }
+
+        // 根据当前单位构成微调（有人格偏好作为基础）
+        if (unitCounts.TANK + unitCounts.HEAVY_TANK >= 3) {
+            talentPriority = ['armor', ...talentPriority.filter(t => t !== 'armor')];
+        }
+        if (unitCounts.ARTILLERY + unitCounts.LIGHT_ARTILLERY >= 3) {
+            talentPriority = ['artillery', ...talentPriority.filter(t => t !== 'artillery')];
+        }
+        if (unitCounts.FIGHTER + unitCounts.BOMBER >= 2) {
+            talentPriority = ['aviation', ...talentPriority.filter(t => t !== 'aviation')];
+        }
+        if (unitCounts.INFANTRY >= 5) {
+            talentPriority = ['infantry', ...talentPriority.filter(t => t !== 'infantry')];
+            if (talentPriority.includes('speech')) {
+                talentPriority = ['speech', ...talentPriority.filter(t => t !== 'speech')];
+            }
+        }
+
+        // ========== 海战模式：海军天赋优先级大幅提升 ==========
+        if (this.game && this.game.gameMode === 'naval') {
+            const navyLvl = player.talents.navy || 0;
+            if (navyLvl < 1) {
+                talentPriority = ['navy', ...talentPriority.filter(t => t !== 'navy')];
+                console.log(`  [海战模式] ${this.getPersona().name} 海军Lv${navyLvl}，海军天赋提升至最高优先级`);
+            } else if (navyLvl < 2 && talentPriority[0] !== 'navy') {
+                const idx = talentPriority.indexOf('navy');
+                if (idx > 1) {
+                    talentPriority.splice(idx, 1);
+                    talentPriority.splice(1, 0, 'navy');
+                    console.log(`  [海战模式] ${this.getPersona().name} 海军Lv${navyLvl}，海军天赋提升至第二优先级`);
+                }
+            }
+        }
+
+        // ========== 5. 构建候选天赋列表（过滤不可用的） ==========
+        const candidates = [];
+        for (const tid of talentPriority) {
+            const cost = player.getTalentCost(tid);
+            if (cost === null) continue; // 满级
+            if (!talentBenefitCheck(tid)) {
+                console.log(`  [天赋] 跳过 ${CONFIG.TALENTS[tid].name}：无受益单位或过贵`);
+                continue;
+            }
+            // 扩张模式有中立城市：只允许经济/演说（除非长期攒钱，海战模式允许海军）
+            const allowExpandNaval = (this.game && this.game.gameMode === 'naval' && tid === 'navy');
+            if (!isHoarding && mode === 'EXPAND' && tid !== 'economy' && tid !== 'speech' && !allowExpandNaval) {
+                const neutralCitiesLeft = this.game.map.tiles.filter(t => t.isCity && t.owner === null).length;
+                if (neutralCitiesLeft > 0) {
+                    console.log(`  [天赋] 跳过 ${CONFIG.TALENTS[tid].name}：扩张期(${neutralCitiesLeft}中立城)，优先暴兵`);
+                    continue;
+                }
+            }
+            // 均势：非经济/演说天赋需要大安全边界（除非长期攒钱，海战海军不卡）
+            const allowStalemateNaval = (this.game && this.game.gameMode === 'naval' && tid === 'navy');
+            if (!isHoarding && isStalemate && tid !== 'economy' && tid !== 'speech' && !allowStalemateNaval && cost > player.money * 0.3) {
+                console.log(`  [天赋] 跳过 ${CONFIG.TALENTS[tid].name}：均势期花费$${cost}占${Math.round(cost/player.money*100)}%，优先暴兵`);
+                continue;
+            }
+            const currentLvl = player.talents[tid] || 0;
+
+            // 阶段门槛（各人格有earlyUpgrades标记）
+            const isEarly = turn < 5;
+            const isMid = turn >= 5 && turn < 12;
+            if (isEarly && currentLvl >= 1) continue;
+            if (isMid && currentLvl >= 2) continue;
+
+            // 计算升级价值分数
+            const valueScore = (currentLvl + 1) / cost * 10000;
+            candidates.push({ id: tid, cost, lvl: currentLvl, valueScore });
+        }
+
+        if (candidates.length === 0) {
+            return; // 无可用候选
+        }
+
+        candidates.sort((a, b) => b.valueScore - a.valueScore);
+
+        // ========== 6. 智能决策：升级天赋 vs 存钱暴兵 ==========
+        // 计算单位平均费用（作为对比基准）
+        const avgUnitCost = totalUnits > 0
+            ? myUnits.reduce((s, u) => s + u.stats.cost, 0) / totalUnits
+            : 300;
+
+        const bestCandidate = candidates[0];
+        const upgradeCost = bestCandidate.cost;
+
+        // 计算升级后可招募的单位数（机会成本）
+        const potentialUnits = Math.floor(upgradeCost / avgUnitCost);
+
+        // 如果花同样的钱能招6个以上单位且全军<5，权衡一下
+        // 全局天赋（经济/演说）不受此限制——永久性收益远超一次性暴兵
+        const isGlobalTalent = bestCandidate.id === 'economy' || bestCandidate.id === 'speech';
+        if (!isGlobalTalent && potentialUnits >= 6 && totalUnits < 5) {
+            console.log(`  [天赋] 跳过 ${CONFIG.TALENTS[bestCandidate.id].name}：$${upgradeCost} 可招${potentialUnits}个单位(当前${totalUnits}个)`);
+            return;
+        }
+
+        // 如果升级花费超过当前金钱的 85% (非早期人格) → 放宽原 75% 门槛
+        if (upgradeCost > player.money * 0.85 && !persona.earlyUpgrades) {
+            console.log(`  [天赋] 暂缓 ${CONFIG.TALENTS[bestCandidate.id].name}：花费$${upgradeCost} 占${Math.round(upgradeCost/player.money*100)}%`);
+            return;
+        }
+
+        // 基于人格的储备金比例（降低保底以鼓励早期投资）
+        const effectiveReserve = persona.earlyUpgrades
+            ? Math.round(reserveGold * 0.35)
+            : Math.round(reserveGold * 0.65);
+
+        if (player.money >= upgradeCost + effectiveReserve) {
+            const result = player.upgradeTalent(bestCandidate.id);
+            if (result.success) {
+                console.log(`  [天赋] ${CONFIG.TALENTS[bestCandidate.id].name} → Lv${result.newLevel}（人格:${persona.name} 花费$${result.cost} 剩余$${player.money}）`);
+                return;
+            }
+        }
+
+        // ========== 7. 兜底：如果最便宜的也买不起就算了 ==========
+        const cheapest = candidates[candidates.length - 1];
+        if (cheapest !== bestCandidate && player.money >= cheapest.cost + reserveGold) {
+            const result = player.upgradeTalent(cheapest.id);
+            if (result.success) {
+                console.log(`  [天赋] 兜底${CONFIG.TALENTS[cheapest.id].name} Lv${result.newLevel} (${persona.name})`);
+            }
+        }
     }
     
     /**
@@ -5880,7 +9478,7 @@ class AdvancedAI {
     }
 
     // 计算城市的招募权重（用于先算城市权重再分配招募）
-    getRecruitmentWeight(city, strategicContext, frontlineCenter = null, threatScore = 0) {
+    getRecruitmentWeight(city, strategicContext, frontlineCenter = null, threatScore = 0, strategicTarget = null) {
         // 基础权重
         let weight = RECRUITMENT_WEIGHT.BASE_BONUS;
 
@@ -5893,6 +9491,30 @@ class AdvancedAI {
             }
         }
 
+        // 指向性加分：优先在离战略目标最近的城市招募（部队出来就能打）
+        if (strategicTarget) {
+            const targetDist = Utils.hexDistance(city.q, city.r, strategicTarget.q, strategicTarget.r);
+            if (targetDist <= 3) weight += 2.0;      // 紧贴目标，最高优先
+            else if (targetDist <= 5) weight += 1.2;  // 近距离
+            else if (targetDist <= 8) weight += 0.5;  // 中距离
+        }
+        
+        // 指向性加分：优先在离敌方城市最近的城市招募（夺城任务就近出兵）
+        try {
+            const enemyCities = this.game.map.tiles.filter(t => 
+                (t.isCity || t.isBase) && t.owner !== this.playerId && t.owner !== null
+            );
+            if (enemyCities.length > 0) {
+                let bestEnemyCityDist = Infinity;
+                for (const ec of enemyCities) {
+                    bestEnemyCityDist = Math.min(bestEnemyCityDist, Utils.hexDistance(city.q, city.r, ec.q, ec.r));
+                }
+                if (bestEnemyCityDist <= 3) weight += 1.5;
+                else if (bestEnemyCityDist <= 5) weight += 0.8;
+                else if (bestEnemyCityDist <= 8) weight += 0.3;
+            }
+        } catch (e) {}
+
         // 威胁加成（按比例缩放并限制上限）
         const threatBonus = Math.min(RECRUITMENT_WEIGHT.MAX_THREAT_BONUS, threatScore / RECRUITMENT_WEIGHT.THREAT_DIVISOR);
         weight += threatBonus;
@@ -5902,8 +9524,19 @@ class AdvancedAI {
             weight += RECRUITMENT_WEIGHT.CAPTURE_BONUS;
         }
 
-        // 基地略微降低立即招募优先（基地方便生产高成本单位，但通常不宜占据前线名额）
-        if (city.isBase) weight -= 0.2;
+        // 基地是唯一能招募全兵种的城，不应降低权重
+        // 原逻辑：if (city.isBase) weight -= 0.2;  —— 移除，基地始终高优
+
+        // 防御模式下基地受威胁时，大幅提升基地附近城市的招募权重（就地募兵防守）
+        if (strategicContext.mode === 'DEFEND') {
+            const myBase = this.game.map.tiles.find(t => t.isBase && t.baseOwner === this.playerId);
+            if (myBase) {
+                const distToBase = Utils.hexDistance(city.q, city.r, myBase.q, myBase.r);
+                if (distToBase <= 2) weight += 2.5;
+                else if (distToBase <= 4) weight += 1.8;
+                else if (distToBase <= 6) weight += 1.0;
+            }
+        }
 
         // 考虑城市周边的我方兵力密度，若周边已有较多我方部队则降低该城市的招募权重
         try {
@@ -5984,7 +9617,7 @@ class AdvancedAI {
 
                 // 执行攻击
                 const currentTile = this.getUnitTile(attacker);
-                if (currentTile && attacker.movementLeft > 0) {
+                if (currentTile && attacker.movementLeft >= this.getAttackMovementCost(attacker)) {
                     console.log(`  ${attacker.type} 攻击 ${attack.defender.type} (预测伤害:${attack.prediction.damage}, 可击杀:${attack.prediction.canKill})`);
                     await this.performAttack(attacker, attack.defenderTile);
                     await this.delay(this.actionDelay);
@@ -6028,7 +9661,8 @@ class AdvancedAI {
                 
                 // 移动到攻击范围内（如果需要）
                 const dist = Utils.hexDistance(bomberTile.q, bomberTile.r, bestTarget.tile.q, bestTarget.tile.r);
-                const range = bomber.stats.range || 2;
+                const baseRange = bomber.stats.range || 2;
+                const range = bomber._weatherRangeCap > 0 ? Math.min(baseRange, bomber._weatherRangeCap) : baseRange;
                 
                 if (dist > range) {
                     await this.moveToAttackRange(bomber, bestTarget.tile);
@@ -6050,7 +9684,8 @@ class AdvancedAI {
                     console.log(`  轰炸机攻击单个目标 (${singleTarget.q},${singleTarget.r})`);
                     
                     const dist = Utils.hexDistance(bomberTile.q, bomberTile.r, singleTarget.q, singleTarget.r);
-                    const range = bomber.stats.range || 2;
+                    const baseRange = bomber.stats.range || 2;
+                    const range = bomber._weatherRangeCap > 0 ? Math.min(baseRange, bomber._weatherRangeCap) : baseRange;
                     
                     if (dist > range) {
                         await this.moveToAttackRange(bomber, singleTarget);
@@ -6072,7 +9707,8 @@ class AdvancedAI {
     // 【新增】轰炸机寻找最佳单个目标
     findBestBomberSingleTarget(bomber, bomberTile) {
         const enemies = this.game.players[1 - this.playerId].units;
-        const range = bomber.stats.range || 2;
+        const baseRange = bomber.stats.range || 2;
+        const range = bomber._weatherRangeCap > 0 ? Math.min(baseRange, bomber._weatherRangeCap) : baseRange;
         const movement = bomber.movementLeft;
         
         let bestTarget = null;
@@ -6119,13 +9755,15 @@ class AdvancedAI {
         const artilleryTile = this.getUnitTile(artillery);
         if (!artilleryTile) return;
 
-        const range = artillery.stats.range || 2;
+        const baseRange = artillery.stats.range || 2;
+        const range = artillery._weatherRangeCap > 0 ? Math.min(baseRange, artillery._weatherRangeCap) : baseRange;
+        const minRange = artillery.stats.minRange || 1;
 
         // 优先检查当前是否已在攻击范围内：如果在射程内且有目标，直接攻击（绕过风筝移动）
         const currentTile = this.getUnitTile(artillery);
         if (currentTile) {
             const distNow = Utils.hexDistance(currentTile.q, currentTile.r, targetTile.q, targetTile.r);
-            if (distNow <= range && targetTile.units && targetTile.units.length > 0) {
+            if (distNow >= minRange && distNow <= range && targetTile.units && targetTile.units.length > 0) {
                 if (artillery.movementLeft >= 2) {
                     console.log(`  火炮直接远程攻击 (在射程内) (${targetTile.q},${targetTile.r})`);
                     await this.performAttack(artillery, targetTile);
@@ -6157,7 +9795,7 @@ class AdvancedAI {
         const finalTile = this.getUnitTile(artillery);
         if (!finalTile || artillery.movementLeft < 2) return;
         const finalDist = Utils.hexDistance(finalTile.q, finalTile.r, targetTile.q, targetTile.r);
-        if (finalDist <= range && targetTile.units && targetTile.units.length > 0) {
+        if (finalDist >= minRange && finalDist <= range && targetTile.units && targetTile.units.length > 0) {
             console.log(`  火炮远程攻击 (${targetTile.q},${targetTile.r})`);
             await this.performAttack(artillery, targetTile);
             await this.delay(this.actionDelay);
@@ -6169,19 +9807,23 @@ class AdvancedAI {
         const unitTile = this.getUnitTile(unit);
         if (!unitTile) return null;
         
-        const range = unit.stats.range || 1;
+        const baseRange = unit.stats.range || 1;
+        const range = unit._weatherRangeCap > 0 ? Math.min(baseRange, unit._weatherRangeCap) : baseRange;
+        const minRange = unit.stats.minRange || 1;
+        if (minRange > range) return null; // 雾天榴弹炮无法攻击任何目标
         const enemies = this.game.players[1 - this.playerId].units;
         
         let bestTarget = null;
         let bestScore = -Infinity;
         
-        const isArtillery = unit.type === 'ARTILLERY' || unit.type === 'BOMBER';
+        const isArtillery = unit.type === 'ARTILLERY' || unit.type === 'BOMBER' || unit.type === 'HOWITZER' || unit.type === 'LIGHT_ARTILLERY' || unit.type === 'CARRIER' || unit.type === 'BATTLESHIP';
+        const isBomber = unit.type === 'BOMBER';
         for (const enemy of enemies) {
             const enemyTile = this.getUnitTile(enemy);
             if (!enemyTile) continue;
             
             const dist = Utils.hexDistance(unitTile.q, unitTile.r, enemyTile.q, enemyTile.r);
-            if (dist > range) continue;
+            if (dist < minRange || dist > range) continue;
             
             const prediction = this.combatCalc.predictCombat(unit, enemy, unitTile, enemyTile);
             // 若可击杀则立即返回该目标（优先击杀），避免放过残血单位
@@ -6189,7 +9831,7 @@ class AdvancedAI {
             
             // 火炮/轰炸机策略：只要目标在射程内就优先攻击（避免因风险过度保守）
             if (!isArtillery) {
-                // 更激进的攻击策略：只有确定会死且不能击杀且损失低于阈值才放弃（使用配置）
+                // 更激进的攻击策略：只有确定会死且不能击杀且损失低于阈值才放弃
                 if (prediction.willDie && !prediction.canKill && prediction.valueExchange < AI_MOVE_COMBAT_CONFIG.COMBAT.ABORT_ATTACK_THRESHOLD) continue;
             }
             
@@ -6197,25 +9839,92 @@ class AdvancedAI {
             if (prediction.canKill) score += 800;  // 击杀加分提高
             if (prediction.isRangedAttack) score += 100; // 远程攻击加分
             // 火炮优先远程（最大射程）目标
-            if (isArtillery) {
+            if (isArtillery && !isBomber) {
                 const rangeBonus = (dist === range) ? 600 : 0; // 优先攻击最远处的目标（例如2格）
                 score += rangeBonus;
-                // 进一步倾向轰炸机/火炮进行主动攻击：轻微增加基础分
+                // 进一步倾向小型火炮进行主动攻击
                 score += 200;
             }
-            // 攻击高价值单位加分
+            
+            // 攻击高价值单位加分（反映单位造价）
             score += enemy.stats.cost * 0.1;
             
-            // 【重点】优先攻击正在占领/接近我方城市的敌军（按权重）
+            // === 智能目标选择 ===
+            
+            // 【1】最优先：正在占领我方城市的敌军
+            const isCapturing = enemyTile.capturingPlayer !== undefined && enemyTile.capturingPlayer !== null && enemyTile.capturingPlayer !== this.playerId;
+            if (isCapturing && (enemyTile.isCity || enemyTile.isBase)) {
+                const captureUrgency = 1200 + (enemyTile.captureProgress || 0) * 10; // 进度越高越紧急
+                score += captureUrgency;
+            }
+            
+            // 【2】逼近/占据我方城市的敌军（按城市类型加权防御）
             if (enemyTile.isCity && enemyTile.owner === this.playerId) {
                 const wt = AI_MOVE_COMBAT_CONFIG.CITY_THREAT_WEIGHTS[enemy.type] || 1;
-                const add = Math.round(1000 * wt);
-                score += add;
-                console.log(`    发现敌军正在接近/占领我方城市 (${enemyTile.q},${enemyTile.r}) 类型=${enemy.type} 加分=${add}`);
+                let cityBonus = Math.round(1000 * wt);
+                // 高价值城市额外加成（导弹/补给/大都市失守影响更大）
+                if (enemyTile.cityType === 'missile' || enemyTile.cityType === 'supply') cityBonus += 400;
+                else if (enemyTile.cityType === 'metropolis') cityBonus += 350;
+                else if (enemyTile.cityType === 'industrial' || enemyTile.cityType === 'airport') cityBonus += 200;
+                score += cityBonus;
             }
-            // 【重点】优先攻击正在占领中的敌军
-            if (enemyTile.capturingPlayer !== undefined && enemyTile.capturingPlayer !== this.playerId) {
-                score += 800;
+            
+            // 【3】火炮专属：优先攻击装甲（反坦克炮 bonusVs TANK/HEAVY_TANK +60%）
+            if (unit.type === 'ARTILLERY') {
+                if (enemy.type === 'HEAVY_TANK') score += 500;
+                else if (enemy.type === 'TANK') score += 350;
+            }
+            
+            // 【4】轰炸机专属：优先攻击敌军堆叠格（面积攻击命中多个目标）
+            if (isBomber) {
+                const stackCount = enemyTile.units ? enemyTile.units.filter(u => u.owner !== this.playerId).length : 1;
+                if (stackCount >= 2) score += stackCount * 400; // 2体+800, 3体+1200
+                // 轰炸机次要目标：高威胁单位（重坦、火炮）
+                if (enemy.type === 'ARTILLERY' || enemy.type === 'HEAVY_TANK') score += 250;
+            }
+
+            // 【5】隐匿特种兵专属：暗杀脆弱高价值单位
+            if (unit.type === 'COMMANDO' && unit._isHidden) {
+                // 隐匿攻击浪费在步兵上不划算（步兵廉价且16伤害溢杀）
+                if (enemy.type === 'INFANTRY') {
+                    const isOnlyTarget = enemies.filter(e => {
+                        const et = this.getUnitTile(e);
+                        return et && Utils.hexDistance(unitTile.q, unitTile.r, et.q, et.r) <= range;
+                    }).length <= 1;
+                    if (!isOnlyTarget) score -= 500; // 有其他可选目标时不浪费在步兵上
+                    else score -= 100; // 唯一目标，小惩罚
+                }
+                // 优先击杀脆弱单位（火炮、轻火炮、轰炸机）—— 一击必杀
+                if (['ARTILLERY', 'LIGHT_ARTILLERY', 'BOMBER', 'FIGHTER'].includes(enemy.type)) {
+                    // 估算是否可一击击杀（16隐匿伤害 vs 脆皮血量）
+                    const estimatedDmg = prediction.damage || (unit.stats.attack * 2);
+                    if (estimatedDmg >= enemy.currentHealth * 0.8) {
+                        score += 900; // 几乎必杀，极高优先
+                    } else {
+                        score += 500; // 重创
+                    }
+                    // 孤立目标额外加分（远离敌方支援，安全撤退）
+                    let nearestEnemyAllyDist = 5;
+                    const otherEnemies = this.game.players[1 - this.playerId].units.filter(e => e !== enemy);
+                    for (const ally of otherEnemies) {
+                        const allyTile = this.getUnitTile(ally);
+                        if (allyTile) {
+                            const d = Utils.hexDistance(enemyTile.q, enemyTile.r, allyTile.q, allyTile.r);
+                            if (d < nearestEnemyAllyDist) nearestEnemyAllyDist = d;
+                        }
+                    }
+                    if (nearestEnemyAllyDist >= 3) score += 350; // 孤立无援，安全刺杀
+                    if (nearestEnemyAllyDist >= 4) score += 250;
+                }
+                // 坦克/重坦：隐匿16攻可打残但难秒杀，中等优先
+                if (enemy.type === 'TANK') {
+                    if (enemy.currentHealth <= 12) score += 300; // 残血坦克可击杀
+                    else score += 100; // 满血坦克不优先
+                }
+                if (enemy.type === 'HEAVY_TANK') {
+                    if (enemy.currentHealth <= 8) score += 200; // 残血重坦
+                    else score -= 200; // 满血重坦太硬，隐匿浪费
+                }
             }
             
             if (score > bestScore) {
@@ -6277,13 +9986,13 @@ class AdvancedAI {
                 try {
                     if (task.forceHold) {
                         const uid = this.getUnitId(unit);
-                        this.lockedUnitsForBase.add(uid);
+                        this.taskSystem.lockedUnitsForBase.add(uid);
                     }
                 } catch (e) {}
                 
                 // 【新增】对于占领任务，给步兵设置记忆
                 if ((task.type === 'CAPTURE_NEUTRAL' || task.type === 'CAPTURE_ENEMY_CITY' || task.type === 'CAPTURE_BASE') 
-                    && unit.type === 'INFANTRY') {
+                    && (unit.type === 'INFANTRY' || unit.type === 'COMMANDO')) {
                     this.rememberUnitTask(unit, task.target, 'CAPTURE_CITY');
                 }
                 
@@ -6314,7 +10023,7 @@ class AdvancedAI {
                 return 2;
             case 'CAPTURE_NEUTRAL':
             case 'CAPTURE_ENEMY_CITY':
-                return 1;  // 占领只需要1个步兵
+                return 2;  // 占领需要至少2个步兵（加速占领+冗余保护）
             case 'CAPTURE_BASE':
                 return 2;  // 占领基地可以多派步兵
             case 'GARRISON_BASE':
@@ -6458,15 +10167,20 @@ class AdvancedAI {
     // 评估单位执行某任务的适合度
     getUnitTaskScore(unit, task) {
         let score = 0;
+        const isHiddenCommando = unit.type === 'COMMANDO' && unit._isHidden;
         
         switch (task.type) {
             case 'ELIMINATE_ENEMY':
             case 'ATTACK_CITY':
             case 'ATTACK_BASE':
-                // 攻击任务：高攻击力单位优先；步兵不适合正面进攻，给予惩罚
+                // 攻击任务：高攻击力单位优先
                 score = unit.stats.attack;
                 if (['HEAVY_TANK', 'BOMBER'].includes(unit.type)) score += 20;
-                if (unit.type === 'INFANTRY') score -= 40; // 降低步兵在攻击任务的优先度
+                if (unit.type === 'INFANTRY') score -= 40;
+                // 隐匿特种兵：优秀的暗杀者，优先分配攻击任务
+                if (isHiddenCommando) score += 60;
+                // 暴露特种兵：脆弱，降权
+                if (unit.type === 'COMMANDO' && !unit._isHidden) score -= 40;
                 break;
                 
             case 'DEFEND_BASE':
@@ -6475,25 +10189,30 @@ class AdvancedAI {
             case 'GARRISON_CITY':
                 // 防守任务：高防御/血量单位优先
                 score = unit.stats.defense + unit.stats.health / 10;
-                // 优先重坦/步兵顶线
                 if (['HEAVY_TANK', 'INFANTRY', 'TANK'].includes(unit.type)) score += 15;
-                // 明确防守任务时，进一步优先坦克/步兵（鼓励顶线）
                 if (['DEFEND_BASE', 'DEFEND_CITY', 'EMERGENCY_DEFEND'].includes(task.type) && ['TANK', 'INFANTRY'].includes(unit.type)) {
                     score += 150;
                 }
+                // 特种兵不擅长防守（暴露后脆弱）
+                if (unit.type === 'COMMANDO') score -= 30;
                 break;
                 
             case 'CAPTURE_NEUTRAL':
             case 'CAPTURE_ENEMY_CITY':
             case 'CAPTURE_BASE':
-                // 占领任务：步兵唯一
-                if (unit.type === 'INFANTRY') score = 180; // 增强化步兵在占领任务中的权重
+                // 占领任务：步兵/特种兵优先
+                if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') {
+                    score = isHiddenCommando ? 220 : 180; // 隐匿突袭占城额外加分
+                }
                 break;
                 
             case 'ADVANCE':
-                // 推进任务：移动力高的优先；步兵适度降低优先级
+                // 推进任务：移动力高的优先
                 score = unit.stats.movement * 10;
                 if (unit.type === 'INFANTRY') score -= 10;
+                // 隐匿特种兵高机动绕后
+                if (isHiddenCommando) score += 25;
+                if (unit.type === 'COMMANDO' && !unit._isHidden) score -= 15;
                 break;
                 
             default:
@@ -6532,7 +10251,7 @@ class AdvancedAI {
             case 'EXPAND':
                 // 移动到目标占领
                 // 【新增】记住目标，下回合继续
-                if (unit.type === 'INFANTRY') {
+                if (unit.type === 'INFANTRY' || unit.type === 'COMMANDO') {
                     this.rememberUnitTask(unit, task.target, 'CAPTURE_CITY');
                 }
                 await this.moveToCapture(unit, task.target);
@@ -6688,6 +10407,7 @@ class AdvancedAI {
             if (!currentTile) return;
             
             const range = unit.stats.range || 1;
+            const minRange = unit.stats.minRange || 1;
             const enemies = this.game.players[1 - this.playerId].units;
             
             // 找到威胁被保护位置的敌人
@@ -6699,7 +10419,7 @@ class AdvancedAI {
                 if (!enemyTile) continue;
                 
                 const distToMe = Utils.hexDistance(currentTile.q, currentTile.r, enemyTile.q, enemyTile.r);
-                if (distToMe > range) continue;
+                if (distToMe < minRange || distToMe > range) continue;
                 
                 const distToProtected = Utils.hexDistance(protectedTile.q, protectedTile.r, enemyTile.q, enemyTile.r);
                 
@@ -6746,8 +10466,9 @@ class AdvancedAI {
         // 检查是否在攻击范围内
         const distance = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
         const range = unit.stats.range || 1;
+        const minRange = unit.stats.minRange || 1;
         
-        if (distance <= range && this.canAttack(unit)) {
+        if (distance >= minRange && distance <= range && this.canAttack(unit)) {
             // 在范围内，直接攻击
             if (targetTile.units && targetTile.units.length > 0) {
                 await this.performAttack(unit, targetTile);
@@ -6760,7 +10481,7 @@ class AdvancedAI {
             const newTile = this.getUnitTile(unit);
             if (newTile && this.canAttack(unit)) {
                 const newDist = Utils.hexDistance(newTile.q, newTile.r, targetTile.q, targetTile.r);
-                if (newDist <= range && targetTile.units && targetTile.units.length > 0) {
+                if (newDist >= minRange && newDist <= range && targetTile.units && targetTile.units.length > 0) {
                     await this.performAttack(unit, targetTile);
                 }
             }
@@ -6768,14 +10489,14 @@ class AdvancedAI {
     }
     
     canAttack(unit) {
-        const cost = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER') ? 2 : 1;
-        return unit.movementLeft >= cost;
+        return unit.movementLeft >= this.getAttackMovementCost(unit);
     }
     
     // 移动到攻击范围内
     async moveToAttackRange(unit, targetTile) {
         const range = unit.stats.range || 1;
-        const attackCost = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER') ? 2 : 1;
+        const minRange = unit.stats.minRange || 1;
+        const attackCost = this.getAttackMovementCost(unit);
         
         let maxMoves = 10;
         while (unit.movementLeft > attackCost && maxMoves > 0) {
@@ -6783,7 +10504,8 @@ class AdvancedAI {
             if (!unitTile) break;
             
             const distance = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
-            if (distance <= range) break; // 已在攻击范围
+            // 在有效射程内：距离 >= 最小射程 且 <= 最大射程
+            if (distance >= minRange && distance <= range) break;
             
             // 找到最近的攻击位置
             const attackPosition = this.combatCalc.findBestAttackPosition(unit, unitTile, targetTile);
@@ -6809,6 +10531,20 @@ class AdvancedAI {
             const unitTile = this.getUnitTile(unit);
             if (!unitTile) break;
             if (unitTile === target) break; // 已到达
+            
+            // 敌方基地：非步兵/非特种兵最多1个进入（步兵和特种兵可无限进入占领）
+            if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO' && target.isBase && target.baseOwner !== this.playerId) {
+                const dist = Utils.hexDistance(unitTile.q, unitTile.r, target.q, target.r);
+                if (dist <= 1 && target.units) {
+                    const myNonCapturerOnBase = target.units.filter(
+                        u => u.owner === this.playerId && u.type !== 'INFANTRY' && u.type !== 'COMMANDO'
+                    ).length;
+                    if (myNonCapturerOnBase >= 1) {
+                        console.log(`  [基地占位] ${unit.type} 停在基地邻格(已有${myNonCapturerOnBase}非占领导位)，为步兵/特种兵让路`);
+                        break;
+                    }
+                }
+            }
             
             const moved = await this.moveUnitToOnce(unit, target);
             if (!moved) break;
@@ -6857,8 +10593,8 @@ class AdvancedAI {
     }
     
     // 移动单位到目标（完整路径）
-    async moveUnitTo(unit, target) {
-        let maxMoves = unit.stats.movement + 2;  // 基于单位移动力设定上限
+    async moveUnitTo(unit, target, forceForward = false) {
+        let maxMoves = unit.movementLeft + 2;  // 基于当前移动力设定上限
         
         while (unit.movementLeft > 0 && maxMoves > 0) {
             const unitTile = this.getUnitTile(unit);
@@ -6869,10 +10605,30 @@ class AdvancedAI {
             const distToTarget = Utils.hexDistance(unitTile.q, unitTile.r, target.q, target.r);
             if (distToTarget === 0) break;
             
+            // 敌方基地：非步兵/非特种兵最多1个进入基地格（步兵和特种兵可无限进入，用于占领）
+            if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO' && target.isBase && target.baseOwner !== this.playerId) {
+                if (distToTarget <= 1 && target.units) {
+                    const myNonCapturerOnBase = target.units.filter(
+                        u => u.owner === this.playerId && u.type !== 'INFANTRY' && u.type !== 'COMMANDO'
+                    ).length;
+                    if (myNonCapturerOnBase >= 1) {
+                        console.log(`  [基地占位] ${unit.type} 停在基地邻格(已有${myNonCapturerOnBase}非占领导位)，为步兵/特种兵让路`);
+                        break;
+                    }
+                }
+            }
+            
             const moveBefore = unit.movementLeft;
-            const moved = await this.moveUnitToOnce(unit, target);
+            const prevTile = this.getUnitTile(unit);
+            const moved = await this.moveUnitToOnce(unit, target, forceForward);
             
             if (!moved) break;
+            
+            // 设置兵模朝向
+            if (prevTile) {
+                const newTile = this.getUnitTile(unit);
+                if (newTile) unit.facingRight = newTile.q > prevTile.q;
+            }
             
             // 如果移动力没有变化，说明出了问题，防止死循环
             if (unit.movementLeft >= moveBefore) {
@@ -6886,7 +10642,7 @@ class AdvancedAI {
     }
     
     // 单步移动 - 考虑地形代价和脆弱单位安全
-    async moveUnitToOnce(unit, targetTile) {
+    async moveUnitToOnce(unit, targetTile, forceForward = false) {
         const unitTile = this.getUnitTile(unit);
         if (!unitTile || unitTile === targetTile) return false;
         
@@ -6900,7 +10656,7 @@ class AdvancedAI {
         }
         
         // 脆弱单位需要特殊处理
-        const isFragile = ['ARTILLERY', 'BOMBER'].includes(unit.type);
+        const isFragile = ['ARTILLERY', 'BOMBER', 'LIGHT_ARTILLERY', 'CARRIER'].includes(unit.type);
         const isFlying = ['FIGHTER', 'BOMBER'].includes(unit.type);
         
         // 简单的反卡死历史记录（跨回合保留）
@@ -6910,8 +10666,8 @@ class AdvancedAI {
         // 计算当前从当前位置到目标的最短可达路径长度（BFS）
         let currentPathLen = Infinity;
         try {
-            const currentPath = this.game.map.findPathBFS(unitTile, targetTile, []);
-            if (currentPath) currentPathLen = currentPath.length;
+            const currentPath = this.game.map.findPathBFS(unitTile, targetTile, [], unit);
+            if (currentPath) currentPathLen = currentPath.cost !== undefined ? currentPath.cost : currentPath.length;
         } catch (e) {
             currentPathLen = Infinity;
         }
@@ -6923,21 +10679,37 @@ class AdvancedAI {
         for (const tile of this.game.movableTiles) {
             let score = 0;
             
-            // 计算考虑路径可达性的“路径长度减少”得分（优先减少最短路径长度）
+            // 禁止回合内重复访问同一格（防止来回震荡）
+            try {
+                const visited = this.unitVisitedThisTurn.get(this.getUnitId(unit));
+                if (visited && visited.has(`${tile.q},${tile.r}`)) continue;
+            } catch (e) {}
+            
+            // 计算路径减少得分
             let pathPenalty = 0;
             let candidatePathLen = Infinity;
             try {
-                const candidatePath = this.game.map.findPathBFS(tile, targetTile, []);
-                if (candidatePath) candidatePathLen = candidatePath.length;
+                const candidatePath = this.game.map.findPathBFS(tile, targetTile, [], unit);
+                if (candidatePath) candidatePathLen = candidatePath.cost !== undefined ? candidatePath.cost : candidatePath.length;
             } catch (e) {
                 candidatePathLen = Infinity;
             }
 
             // pathProgress >0 表示该移动能缩短到目标的最短路径
-            const pathProgress = (currentPathLen === Infinity || candidatePathLen === Infinity) ? 0 : (currentPathLen - candidatePathLen);
+            const bfsFailed = (currentPathLen === Infinity || candidatePathLen === Infinity);
+            const pathProgress = bfsFailed ? 0 : (currentPathLen - candidatePathLen);
 
             // 优先考虑能减少最短可行路径长度的移动（使用配置权重）
             score += pathProgress * AI_MOVE_COMBAT_CONFIG.PATH_PROGRESS_WEIGHT;
+
+            // 【关键修复】当 BFS 完全无法找到到目标的路径时（前线被密集阻断），
+            // 用 hex 距离兜底，保证单位至少向目标方向（而非相反方向/随机方向）移动
+            if (bfsFailed && !isFragile) {
+                const curHexDist = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
+                const candHexDist = Utils.hexDistance(tile.q, tile.r, targetTile.q, targetTile.r);
+                const hexProgress = curHexDist - candHexDist;
+                score += hexProgress * (AI_MOVE_COMBAT_CONFIG.PATH_PROGRESS_WEIGHT * 1.5);
+            }
 
             // 如果候选位置不可达（candidatePathLen==Infinity）且当前可达，则追加惩罚
             if (candidatePathLen === Infinity && currentPathLen !== Infinity) {
@@ -6951,8 +10723,8 @@ class AdvancedAI {
 
             // 如果单位不是飞行单位且路径可能被水阻挡，使用更严格的阻塞估算
             if (!isFlying && candidatePathLen === Infinity) {
-                // 给不可达到目标方向强硬否决级别惩罚
-                score += AI_MOVE_COMBAT_CONFIG.UNREACHABLE_PENALTY;
+                // 给不可达到目标方向强硬否决级别惩罚（但放松：hex距离兜底已在上面加入）
+                score += Math.max(AI_MOVE_COMBAT_CONFIG.UNREACHABLE_PENALTY, -200);
             }
             
             // 如果直接到达目标，最高优先级
@@ -6971,13 +10743,15 @@ class AdvancedAI {
             
             // 脆弱单位安全检查（威胁封顶、火力支援奖励、靠前加成）
             if (isFragile) {
-                // 原始威胁，但应用封顶以防止过度退缩
-                const threatRaw = this.getTileThreat(tile);
-                const maxThr = (AI_MOVE_COMBAT_CONFIG.FRAGILE_MAX_THREAT && AI_MOVE_COMBAT_CONFIG.FRAGILE_MAX_THREAT[unit.type]) || Infinity;
-                const threat = Math.min(threatRaw, maxThr);
-                if (threat > 0) {
-                    const w = AI_MOVE_COMBAT_CONFIG.FRAGILE_THREAT_WEIGHT[unit.type] || 30;
-                    score -= threat * w;
+                if (!forceForward) {
+                    // 原始威胁，但应用封顶以防止过度退缩
+                    const threatRaw = this.getTileThreat(tile);
+                    const maxThr = (AI_MOVE_COMBAT_CONFIG.FRAGILE_MAX_THREAT && AI_MOVE_COMBAT_CONFIG.FRAGILE_MAX_THREAT[unit.type]) || Infinity;
+                    const threat = Math.min(threatRaw, maxThr);
+                    if (threat > 0) {
+                        const w = AI_MOVE_COMBAT_CONFIG.FRAGILE_THREAT_WEIGHT[unit.type] || 30;
+                        score -= threat * w;
+                    }
                 }
 
                 // 友军覆盖奖励
@@ -7016,12 +10790,41 @@ class AdvancedAI {
                     if (prox > 0) {
                         score += prox * (AI_MOVE_COMBAT_CONFIG.FRAGILE_PROXIMITY_BONUS || 0);
                     }
+                    // 后退惩罚：比当前位置更远离敌基的格子受惩罚
+                    const currentDist = Utils.hexDistance(unitTile.q, unitTile.r, enemyBase.q, enemyBase.r);
+                    if (distToEnemyBase > currentDist + 0.5) {
+                        score += (AI_MOVE_COMBAT_CONFIG.ANTI_RETREAT_PENALTY || -300);
+                    }
+                }
+            }
+
+            // 跨回合后退惩罚：不鼓励相对上回合位置倒退
+            if (unit.__lastTurnPos && targetTile) {
+                const lastTurnParts = unit.__lastTurnPos.split(',');
+                const lastTurnQ = parseInt(lastTurnParts[0]);
+                const lastTurnR = parseInt(lastTurnParts[1]);
+                if (!isNaN(lastTurnQ) && !isNaN(lastTurnR)) {
+                    const currentDistToTarget = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
+                    const candidateDistToTarget = Utils.hexDistance(tile.q, tile.r, targetTile.q, targetTile.r);
+                    const lastTurnDistToTarget = Utils.hexDistance(lastTurnQ, lastTurnR, targetTile.q, targetTile.r);
+                    // 候选格比上回合位置更远离目标，且上回合已经不比当前更远
+                    if (candidateDistToTarget > lastTurnDistToTarget && lastTurnDistToTarget <= currentDistToTarget) {
+                        score += (AI_MOVE_COMBAT_CONFIG.ANTI_RETREAT_PENALTY || -300) * 0.5;
+                    }
                 }
             }
             
             if (score > bestScore) {
                 bestScore = score;
                 bestTile = tile;
+            } else if (score === bestScore && bestTile) {
+                // 确定性平局裁决：防止跨回合在两个等分格之间来回震荡
+                // 使用格坐标的稳定哈希，确保同一对格子跨回合结果一致
+                const currentKey = bestTile.q * 10000 + bestTile.r;
+                const candidateKey = tile.q * 10000 + tile.r;
+                if (candidateKey < currentKey) {
+                    bestTile = tile;
+                }
             }
         }
         
@@ -7030,44 +10833,90 @@ class AdvancedAI {
             return false;
         }
 
+        // 强制推进时跳过卡死检测：卡死逃逸可能选择后方安全格，不符合"强制向前"语义
+        let isEscapeMove = false;
+        if (!forceForward) {
         // 反卡死：如果单位连续多回合位置未变化或在小范围内震荡，则选择最安全的格子
         // 更新移动历史（仅记录格坐标）
         const posKey = `${unitTile.q},${unitTile.r}`;
         unit.__moveHistory.push(posKey);
         if (unit.__moveHistory.length > AI_MOVE_COMBAT_CONFIG.STUCK.HISTORY) unit.__moveHistory.shift();
 
-        // 检查是否在过去多次没有实质性前进（历史中多次相同或来回）
+        // 检查是否在过去多次没有实质性前进（历史中多次相同或来回震荡）
         const history = unit.__moveHistory;
         const last = history[history.length-1];
         const prev = history[history.length-2] || null;
+        let isOscillating = false;
         if (last && prev && last === prev) {
+            // 原地不动
             unit.__stuckCounter = (unit.__stuckCounter || 0) + 1;
+        } else if (last && prev && last !== prev) {
+            // 检测A→B→A震荡：当前位置在历史中重复出现过（回到之前去过的格子）
+            let repeatCount = 0;
+            for (let i = 0; i < history.length - 1; i++) {
+                if (history[i] === last) repeatCount++;
+            }
+            // A→B→A 即时检测：两格之前就是同一位置
+            const isImmediateOscillation = history.length >= 3 && history[history.length - 3] === last;
+            if (isImmediateOscillation) {
+                // 立即触发：当前格=两格前，说明刚经历 A→B→A 震荡
+                unit.__stuckCounter = (unit.__stuckCounter || 0) + 3;
+                isOscillating = true;
+                console.log(`    [反震荡] 单位在(${last})检测到A→B→A折返，触发脱困`);
+            } else if (repeatCount >= 1) {
+                // 多次回到同一位置 = 震荡折返
+                unit.__stuckCounter = (unit.__stuckCounter || 0) + 2;
+                isOscillating = true;
+                console.log(`    [反震荡] 单位在(${last})附近来回折返，触发脱困`);
+            } else {
+                unit.__stuckCounter = 0;
+            }
         } else {
             unit.__stuckCounter = 0;
         }
 
         if (unit.__stuckCounter >= AI_MOVE_COMBAT_CONFIG.STUCK.THRESHOLD) {
-            // 脱困策略：综合威胁与可达性选择逃生格
+            // 脱困策略：综合威胁与可达性选择逃生格，同时避免倒退
             let safest = bestTile;
             let bestEscapeScore = -Infinity;
             for (const t of this.game.movableTiles) {
                 const threat = this.getTileThreat(t);
                 const blockage = this.estimatePathBlockage(t, targetTile, unit);
-                const isReachable = (() => {
-                    try {
-                        const p = this.game.map.findPathBFS(t, targetTile, []);
-                        return !!p;
-                    } catch (e) { return false; }
-                })();
-
-                const escapeScore = - threat * 50 - blockage * 200 + (isReachable ? 200 : 0);
+                const pr = this.game.map.findPathBFS(t, targetTile, [], unit);
+                const pathCost = pr ? (pr.cost !== undefined ? pr.cost : pr.length) : Infinity;
+                
+                const escapeScore = - threat * 50 - blockage * 200
+                    + (pathCost < Infinity ? 200 : 0)
+                    - pathCost * 50; // 偏向路径代价更小的方向（避免倒退脱困）
                 if (escapeScore > bestEscapeScore) {
                     bestEscapeScore = escapeScore;
                     safest = t;
                 }
             }
             bestTile = safest;
+            isEscapeMove = true; // 标记为脱困难移动，允许绕过后退检测
             unit.__stuckCounter = 0; // 重置计数
+        }
+        } // if (!forceForward)
+
+        // 防止无谓后退：如果最优移动会增加到达目标的路径代价，原地待命
+        // 放在所有 override 之后，确保任何来源的 bestTile 都经过此检查
+        // 脱困难移动（震荡检测触发）跳过此检查，避免卡死在震荡循环中
+        if (!isEscapeMove) {
+            const finalPathResult = this.game.map.findPathBFS(bestTile, targetTile, [], unit);
+            const finalPathCost = finalPathResult ? (finalPathResult.cost !== undefined ? finalPathResult.cost : finalPathResult.length) : Infinity;
+            if (finalPathCost > currentPathLen && currentPathLen < Infinity) {
+                // 该移动实际在倒退，保留移动力等下一回合
+                this.game.selectedTile = null;
+                return false;
+            }
+        }
+
+        // 诊断：检测是否在向远离目标的方向移动
+        const curHexDist2 = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
+        const newHexDist2 = Utils.hexDistance(bestTile.q, bestTile.r, targetTile.q, targetTile.r);
+        if (newHexDist2 > curHexDist2 && currentPathLen !== Infinity) {
+            console.warn(`    [方向警告] ${unit.type} 向远离目标(${targetTile.q},${targetTile.r})方向移动: (${unitTile.q},${unitTile.r})→(${bestTile.q},${bestTile.r}), hex距离${curHexDist2}→${newHexDist2}, bfs代价当前=${currentPathLen}`);
         }
 
         this.game.handleMove(bestTile);
@@ -7089,14 +10938,14 @@ class AdvancedAI {
     
     // 获取地形移动代价
     getTerrainMoveCost(tile, unit) {
-        if (tile.terrain === 'water' && !['FIGHTER', 'BOMBER'].includes(unit.type)) {
+        if (tile.terrain === 'water' && !['FIGHTER', 'BOMBER', 'DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(unit.type) && !unit._canEnterWater) {
             return Infinity;
         }
         if (tile.terrain === 'mountain') {
-            if (['TANK', 'HEAVY_TANK', 'ARTILLERY'].includes(unit.type)) return 2;
+            if (['TANK', 'HEAVY_TANK', 'ARTILLERY', 'SUPPLY_TRUCK'].includes(unit.type)) return 2;
         }
         if (tile.terrain === 'forest') {
-            if (['TANK', 'HEAVY_TANK'].includes(unit.type)) return 2;
+            if (['TANK', 'HEAVY_TANK', 'SUPPLY_TRUCK'].includes(unit.type)) return 2;
         }
         return 1;
     }
@@ -7106,16 +10955,16 @@ class AdvancedAI {
         // 使用地图的 BFS 查找可通行路径来判断是否存在绕行路线。
         // 如果找不到任何不经过水域的路径，则视为严重阻挡，否则根据路径长度给予较小惩罚。
         try {
-            const path = this.game.map.findPathBFS(fromTile, toTile, []);
-            if (!path) {
+            const result = this.game.map.findPathBFS(fromTile, toTile, [], unit);
+            if (!result) {
                 // 无可行路径（被水阻隔或被占位），高惩罚
                 return 5;
             }
 
-            // 有路径，路径越长说明绕行越多，增加小量惩罚
-            const pathLen = path.length;
-            if (pathLen > 6) return 2;
-            if (pathLen > 4) return 1;
+            // 有路径：用移动代价评估绕行距离
+            const pathCost = result.cost !== undefined ? result.cost : result.length;
+            if (pathCost > 8) return 2;
+            if (pathCost > 5) return 1;
             return 0;
         } catch (e) {
             // 如果地图方法不可用，退回到无惩罚的保守策略
@@ -7179,7 +11028,7 @@ class AdvancedAI {
     
     // 检查步兵是否正在占领城市/基地
     isCapturingCity(unit, unitTile) {
-        if (unit.type !== 'INFANTRY') return false;
+        if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO') return false;
         if (!unitTile) return false;
         
         // 检查是否在城市或基地上
@@ -7208,19 +11057,57 @@ class AdvancedAI {
         const unitTile = this.getUnitTile(unit);
         if (!unitTile) return;
         
+        // 检查移动力是否足够攻击（火炮/轰炸机/轻型火炮需要2点，其余1点）
+        const attackCost = this.getAttackMovementCost(unit);
+        if (unit.movementLeft < attackCost) {
+            return;
+        }
+        
+        // 检查射程（考虑天气射程上限和最小射程）
+        const attackDistance = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
+        const baseRange = unit.stats.range || 1;
+        const effectiveRange = unit._weatherRangeCap > 0 ? Math.min(baseRange, unit._weatherRangeCap) : baseRange;
+        const minRange = unit.stats.minRange || 1;
+        if (attackDistance > effectiveRange) {
+            console.warn(`performAttack 射程不足: ${unit.type} range=${effectiveRange}(cap=${unit._weatherRangeCap}) dist=${attackDistance}`);
+            return;
+        }
+        if (attackDistance < minRange) {
+            console.warn(`performAttack 距离过近: ${unit.type} minRange=${minRange} dist=${attackDistance}`);
+            return;
+        }
+        
+        // 设置选中状态以便渲染时正确显示当前攻击单位（观战时可视）
+        this.game.selectedTile = unitTile;
+        this.game.selectedUnitIndex = unitTile.units.indexOf(unit);
+        if (this.game.selectedUnitIndex < 0) this.game.selectedUnitIndex = 0;
+        
+        // 设置兵模朝向
+        unit.facingRight = targetTile.q > unitTile.q;
+        
         const defender = targetTile.units ? targetTile.units[0] : null;
         if (!defender) return;
+
+        // 防止误伤友军：检查目标单位是否为己方
+        if (defender.owner === this.playerId) {
+            console.warn(`performAttack 跳过友军: ${unit.type} -> ${defender.type}`);
+            return;
+        }
         
         // 检查是否应该攻击
         const prediction = this.combatCalc.predictCombat(unit, defender, unitTile, targetTile);
         
+        // 隐匿特种兵免疫远程攻击，跳过
+        if (prediction.blockedByStealth) {
+            console.log(`    放弃攻击: 目标为隐匿特种兵，免疫远程攻击`);
+            return;
+        }
+
         // 如果会死且不能击杀且价值交换低于阈值，放弃攻击（使用配置阈值）
         if (prediction.willDie && !prediction.canKill && prediction.valueExchange < AI_MOVE_COMBAT_CONFIG.COMBAT.ABORT_ATTACK_THRESHOLD) {
             console.log(`    放弃攻击: 会被反杀且损失大 (阈值 ${AI_MOVE_COMBAT_CONFIG.COMBAT.ABORT_ATTACK_THRESHOLD})`);
             return;
         }
-        
-        const attackDistance = Utils.hexDistance(unitTile.q, unitTile.r, targetTile.q, targetTile.r);
 
         // 触发视觉特效（如果管理器存在），并延迟结算直到弹道到达
         let travelTime = 0;
@@ -7229,8 +11116,8 @@ class AdvancedAI {
             if (this.game && this.game.vfxManager) {
                 const fromPos = Utils.axialToPixel(unitTile.q, unitTile.r, CONFIG.HEX_RADIUS);
                 const toPos = Utils.axialToPixel(targetTile.q, targetTile.r, CONFIG.HEX_RADIUS);
-                const startPos = { x: fromPos.x + this.game.offsetX, y: fromPos.y + this.game.offsetY };
-                const endPos = { x: toPos.x + this.game.offsetX, y: toPos.y + this.game.offsetY };
+                const startPos = { x: fromPos.x * this.game.cameraScale + this.game.cameraX, y: fromPos.y * this.game.cameraScale + this.game.cameraY };
+                const endPos = { x: toPos.x * this.game.cameraScale + this.game.cameraX, y: toPos.y * this.game.cameraScale + this.game.cameraY };
                 const vfxInfo = this.game.vfxManager.triggerAttack(startPos, endPos, unit.type) || {};
                 travelTime = vfxInfo.travelTime || 0;
                 impactDelay = vfxInfo.impactDelay || impactDelay;
@@ -7249,12 +11136,30 @@ class AdvancedAI {
         // 等待弹道到达再结算（让视觉先播放）
         await new Promise(resolve => setTimeout(resolve, travelTime));
 
-        // 在弹道到达时触发爆炸特效
+        // 在弹道到达时触发爆炸特效（榴弹炮：中心+6格溅射同时触发）
         try {
             if (this.game && this.game.vfxManager) {
                 const toPos = Utils.axialToPixel(targetTile.q, targetTile.r, CONFIG.HEX_RADIUS);
-                const endPos = { x: toPos.x + this.game.offsetX, y: toPos.y + this.game.offsetY };
+                const endPos = { x: toPos.x * this.game.cameraScale + this.game.cameraX, y: toPos.y * this.game.cameraScale + this.game.cameraY };
+                // 中心爆炸
                 this.game.vfxManager.addEffect(new ExplosionEffect(endPos.x, endPos.y, unit.type));
+                if (typeof HitSparks !== 'undefined') {
+                    this.game.vfxManager.addEffect(new HitSparks(endPos.x, endPos.y));
+                }
+                // 榴弹炮重炮屏幕震动
+                if (unit.type === 'HOWITZER') {
+                    this.game.vfxManager.triggerShake(12, 400);
+                }
+                // 榴弹炮：同时触发6格溅射爆炸VFX（与中心同步，不等延迟）
+                if (unit.type === 'HOWITZER' && this.game.map) {
+                    const surrounding = this.game.map.getNeighbors(targetTile.q, targetTile.r);
+                    for (const nb of surrounding) {
+                        if (!nb || !nb.units || !nb.units.some(u => u.owner !== unit.owner)) continue;
+                        const nbPos = Utils.axialToPixel(nb.q, nb.r, CONFIG.HEX_RADIUS);
+                        this.game.vfxManager.addEffect(new ExplosionEffect(nbPos.x * this.game.cameraScale + this.game.cameraX, nbPos.y * this.game.cameraScale + this.game.cameraY, unit.type));
+                        this.game.vfxManager.addEffect(new HitSparks(nbPos.x * this.game.cameraScale + this.game.cameraX, nbPos.y * this.game.cameraScale + this.game.cameraY));
+                    }
+                }
             }
         } catch (e) {}
 
@@ -7263,48 +11168,156 @@ class AdvancedAI {
 
         if (!result.success) return;
 
+        // 触发屏幕震动和浮动伤害数字
+        try {
+            if (this.game && this.game.vfxManager) {
+                const toPos = Utils.axialToPixel(targetTile.q, targetTile.r, CONFIG.HEX_RADIUS);
+                const endPos = { x: toPos.x * this.game.cameraScale + this.game.cameraX, y: toPos.y * this.game.cameraScale + this.game.cameraY };
+                
+                let shakeIntensity = 5;
+                if (unit.type === 'HEAVY_TANK' || unit.type === 'ARTILLERY' || unit.type === 'BOMBER') {
+                    shakeIntensity = 10;
+                }
+                const actualDamage = result.result.damage;
+                if (actualDamage >= 30) shakeIntensity += 5;
+                
+                this.game.vfxManager.triggerShake(shakeIntensity, 15);
+                
+                this.game.vfxManager.addEffect(new FloatingTextEffect(
+                    endPos.x, endPos.y - 20,
+                    "-" + actualDamage, "#ff3333"
+                ));
+                
+                if (result.result.counterDamage > 0) {
+                    const unitPos = Utils.axialToPixel(unitTile.q, unitTile.r, CONFIG.HEX_RADIUS);
+                    this.game.vfxManager.addEffect(new FloatingTextEffect(
+                        unitPos.x * this.game.cameraScale + this.game.cameraX, unitPos.y * this.game.cameraScale + this.game.cameraY - 20,
+                        "-" + result.result.counterDamage, "#cccccc"
+                    ));
+                }
+            }
+        } catch(e) {}
+
         // 先更新UI显示剩余血量和预测（不立即移除单位或移动），给玩家视觉时间
         this.game.ui.update();
 
-        // 根据兵种建议的视觉缓冲延迟再最终结算
-        await new Promise(resolve => setTimeout(resolve, impactDelay));
+        // 击杀增强爆炸（与命中爆炸重叠触发，无延迟）
+        if (result.result.targetDestroyed) {
+            try {
+                if (this.game && this.game.vfxManager) {
+                    const ePos = Utils.axialToPixel(targetTile.q, targetTile.r, CONFIG.HEX_RADIUS);
+                    this.game.vfxManager.addEffect(new ExplosionEffect(ePos.x * this.game.cameraScale + this.game.cameraX, ePos.y * this.game.cameraScale + this.game.cameraY, defender.type, true));
+                }
+            } catch (e) {}
+        }
+
+        // 榴弹炮：溅射伤害立即结算（VFX已在弹道到达时同时触发，不再延迟）
+        // 溅射结算必须在 impactDelay 等待之前，确保与中心爆炸同步视觉
+        // 仅对每个邻格的顶层敌军造成溅射伤害
+        if (result.result.howitzerSplash && targetTile) {
+            const surroundingTiles = this.game.map.getNeighbors(targetTile.q, targetTile.r);
+            for (const neighbor of surroundingTiles) {
+                if (!neighbor || !neighbor.units || neighbor.units.length === 0) continue;
+                const topUnit = neighbor.units[0];
+                if (topUnit.owner === unit.owner) continue;
+                if (topUnit.type === 'COMMANDO' && topUnit._isHidden) continue;
+                const dmg = this.game.calculateHowitzerSplashDamage(unit, topUnit, neighbor);
+                topUnit.currentHealth -= dmg;
+                if (topUnit.currentHealth <= 0) {
+                    topUnit.currentHealth = 0;
+                    const splashPlayer = this.game.players[topUnit.owner];
+                    if (splashPlayer) splashPlayer.removeUnit(topUnit);
+                    const idx = neighbor.units.indexOf(topUnit);
+                    if (idx > -1) neighbor.units.splice(idx, 1);
+                    if (neighbor.units.length === 0 && !neighbor.isCity && !neighbor.isBase) {
+                        neighbor.owner = null;
+                    }
+                    this.game.applySplashKillMorale(unit.owner, topUnit);
+                }
+            }
+        }
+
+        // 根据兵种建议的视觉缓冲延迟再最终结算（榴弹炮VFX已提前同步，缩短延迟）
+        const howitzerImpactDelay = unit.type === 'HOWITZER' ? 100 : impactDelay;
+        await new Promise(resolve => setTimeout(resolve, howitzerImpactDelay));
 
         // 处理战斗结果
         if (result.result.attackerDestroyed) {
             this.game.players[unit.owner].removeUnit(unit);
             unitTile.units = unitTile.units.filter(u => u !== unit);
+            // 士气：防守方反击击杀
+            this.game.applyKillMorale(defender.owner, unit);
+            // 经济 Lv3：击杀返金
+            this.game.applyKillRefund(defender.owner, unit);
         } else {
-            const movementCost = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER') ? 2 : 1;
+            const movementCost = (unit.type === 'ARTILLERY' || unit.type === 'BOMBER' || unit.type === 'LIGHT_ARTILLERY' || unit.type === 'HOWITZER' || unit.type === 'BATTLESHIP') ? 2 : 1;
             unit.movementLeft = Math.max(0, unit.movementLeft - movementCost);
+            // 轻型火炮打完可跑
+            if (unit.stats.shootAndScoot) {
+                unit.movementLeft = Math.min(unit.stats.movement, unit.movementLeft + 1);
+            }
         }
 
         if (result.result.targetDestroyed) {
             this.game.players[defender.owner].removeUnit(defender);
             targetTile.units = targetTile.units.filter(u => u !== defender);
+            // 士气：攻击方击杀
+            this.game.applyKillMorale(unit.owner, defender);
+            // 经济 Lv3：击杀返金
+            this.game.applyKillRefund(unit.owner, defender);
             
-            // 重型坦克击杀返还
-            if (unit.stats.killRefund && unit.movementLeft < unit.stats.movement) {
+            // 检查目标格子是否还有剩余敌军
+            const hasRemainingEnemies = targetTile.units.length > 0 && targetTile.units.some(u => u.owner !== unit.owner);
+            
+            // 重型坦克击杀返还：仅在目标格子仍有敌军时返还（与 game.js handleCombatResult 一致）
+            if (unit.stats.killRefund && unit.movementLeft < unit.stats.movement && hasRemainingEnemies) {
                 unit.movementLeft = Math.min(unit.stats.movement, unit.movementLeft + 1);
             }
             
-            // 近战单位移动占领（非远程且有空位）
-            const range = unit.stats.range || 1;
-            const isRanged = range > 1 && attackDistance > 1;
-            if (!isRanged && !result.result.attackerDestroyed && targetTile.units.length < 3) {
-                const hasEnemy = targetTile.units.some(u => u.owner !== unit.owner);
-                if (!hasEnemy) {
-                    unitTile.units = unitTile.units.filter(u => u !== unit);
-                    targetTile.units.unshift(unit);
+            // 近战单位移动占领（远程单位基于基础射程判断，不移动到目标格子；海军不可入陆地）
+            const isRanged = (unit.stats.range || 1) > 1;
+            if (!isRanged && !result.result.attackerDestroyed && !hasRemainingEnemies && targetTile.units.length < 3
+                && this.game.map.isPassable(targetTile, unit)) {
+                unitTile.units = unitTile.units.filter(u => u !== unit);
+                targetTile.units.unshift(unit);
+                // 只有非城市/非基地的地块才直接改变所有权；城市需通过占领进度系统
+                if (!targetTile.isCity && !targetTile.isBase) {
                     targetTile.owner = unit.owner;
                 }
             }
         }
+        
+        // 处理范围伤害清理 (轰炸机溅射导致的击毁)
+        if (result.result.splashDamage && result.result.splashDamage.length > 0) {
+            result.result.splashDamage.forEach(splash => {
+                if (splash.destroyed) {
+                    const splashPlayer = this.game.players[splash.unit.owner];
+                    if (splashPlayer) splashPlayer.removeUnit(splash.unit);
+                    targetTile.units = targetTile.units.filter(u => u.id !== splash.unit.id && u !== splash.unit);
+                    // 士气：溅射击杀
+                    this.game.applySplashKillMorale(unit.owner, splash.unit);
+                }
+            });
+        }
+
+        // 榴弹炮溅射伤害已在 impactDelay 之前结算完毕，此处无需重复处理
         
         this.game.ui.update();
 
         // 清理视觉锁（包括被攻击单位）
         try { unit.vfxLockedUntil = 0; } catch (e) {}
         try { if (defender) defender.vfxLockedUntil = 0; } catch (e) {}
+        
+        // 清除选中状态
+        this.game.selectedTile = null;
+        this.game.selectedUnitIndex = 0;
+        this.game.movableTiles = [];
+        this.game.attackableTiles = [];
+    }
+    
+    // 获取单位攻击所需的移动力（火炮/轰炸机/轻型火炮=2，其余=1）
+    getAttackMovementCost(unit) {
+        return (unit.type === 'ARTILLERY' || unit.type === 'BOMBER' || unit.type === 'LIGHT_ARTILLERY' || unit.type === 'HOWITZER' || unit.type === 'BATTLESHIP') ? 2 : 1;
     }
     
     // 执行招募
@@ -7320,14 +11333,18 @@ class AdvancedAI {
         for (const rec of advice.recommendations) {
             if (!rec.unitType) continue;
             
-            const cost = CONFIG.UNIT_TYPES[rec.unitType].cost;
+            const cost = player.getUnitCost(rec.unitType);
             if (player.money < cost) continue;
             
             // 检查城市是否还能招募
             if (rec.city.units && rec.city.units.length >= 3) continue;
             
             console.log(`→ 招募 ${CONFIG.UNIT_TYPES[rec.unitType].name} 于 (${rec.city.q},${rec.city.r}) [${rec.reason}]`);
-            this.game.recruitUnit(rec.unitType, rec.city);
+            const recruited = this.game.recruitUnit(rec.unitType, rec.city);
+            if (!recruited) {
+                console.warn(`  招募失败（紧急防守），停止本轮招募`);
+                break;
+            }
             await this.delay(this.actionDelay);
         }
     }
@@ -7341,14 +11358,23 @@ class AdvancedAI {
             t.units && t.units.some(u => u.owner === this.playerId)
         );
         
-        // 单位防御优先级（数字越大越应该在前面挡住攻击）
+        // 单位防御优先级（数字越大越在前面挡住攻击）
+        // 水上：海军最高优先（保护运输的陆军）；陆上：重甲在前
         const defenseOrder = {
-            'HEAVY_TANK': 6,  // 重坦克最前
-            'TANK': 5,        // 坦克次之
-            'INFANTRY': 4,    // 步兵第三
-            'FIGHTER': 3,     // 战斗机
-            'ARTILLERY': 1,   // 火炮靠后
-            'BOMBER': 0       // 轰炸机最后
+            'BATTLESHIP': 9,    // 海战核心，最高防御+射程
+            'CARRIER': 8,       // 航母高血量，无反制需掩护
+            'CRUISER': 7,       // 巡洋舰均衡
+            'DESTROYER': 6,     // 驱逐舰快速
+            'SUPPLY_TRUCK': 5,  // 补给车高血量肉盾
+            'HEAVY_TANK': 4,    // 重坦
+            'TANK': 3,          // 坦克
+            'INFANTRY': 2,      // 步兵
+            'COMMANDO': 1,      // 特种兵（隐匿时已有减伤）
+            'FIGHTER': 0,       // 战斗机
+            'LIGHT_ARTILLERY': -1, // 轻炮
+            'HOWITZER': -2,     // 榴弹炮
+            'ARTILLERY': -3,    // 火炮
+            'BOMBER': -4        // 轰炸机
         };
         
         let reorderedCount = 0;
@@ -7402,6 +11428,440 @@ class AdvancedAI {
         const tile = this.getUnitTile(unit);
         if (!tile) return Infinity;
         return Utils.hexDistance(tile.q, tile.r, target.q, target.r);
+    }
+    
+    // 国际事件决策（人格驱动）
+    // 返回选项索引
+    // ==================== 智能事件决策 ====================
+    // 基于局势分析 + 敌方预测 + 人格修正的综合决策
+    makeWorldEventChoice(event, player, enemy) {
+        const persona = this.getPersona();
+        const baseBias = persona ? (persona.worldEventBias || 0.4) : 0.4;
+        const options = event.options;
+        if (!options || options.length === 0) return 0;
+
+        // === 1) 局势评估 ===
+        const myIncome = this._estimatePlayerIncome(player);
+        const enemyIncome = this._estimatePlayerIncome(enemy);
+        const myPower = this._estimatePlayerPower(player);
+        const enemyPower = this._estimatePlayerPower(enemy);
+        const powerRatio = enemyPower > 0 ? myPower / enemyPower : 2;
+        const morale = player.morale || 0;
+        const support = player.worldSupport || 0;
+        const turn = this.game.turnNumber;
+
+        // 绝望指数 — 越高越需要短期救命稻草
+        const powerUrgency = 1 - Math.min(Math.max(powerRatio, 0), 2) / 2;
+        const moraleUrgency = 1 - (Math.max(Math.min(morale, 150), -150) + 150) / 300;
+        const supportSaturation = support < -50 ? 0.3 : (support > 50 ? 0.7 : 0.5); // 极低时再跌也无所谓
+        const turnUrgency = Math.min((turn - 3) / 18, 1);  // 前期不急，后期短视
+        const loanPressure = player.activeLoan ? 0.8 : 0;
+        const urgency = Math.max(0, Math.min(1,
+            powerUrgency * 0.35 + moraleUrgency * 0.25 + turnUrgency * 0.15 + loanPressure * 0.15 +
+            (1 - supportSaturation) * 0.10
+        ));
+
+        // === 2) 预测敌方选择（双边事件专用） ===
+        const isUnilateral = event.type === 'sanction' || event.type === 'aid';
+        let predictedEnemyIdx = null;
+        if (!isUnilateral && event.options) {
+            predictedEnemyIdx = this._predictEnemyEventChoice(event, enemy, player);
+        }
+
+        // === 3) 评估每个选项 ===
+        let bestScore = -Infinity;
+        let bestIdx = 0;
+
+        for (let i = 0; i < options.length; i++) {
+            const opt = options[i];
+            const eff = opt.effects;
+            let score = 0;
+
+            // — 基础打分 —
+            // 支持度：弱者视为生命线（高urgency→高权重），强者可有可无
+            score += (eff.support || 0) * (1.5 + powerUrgency * 1.5);
+            // 士气：强者维持优势（低urgency→高权重），弱者已麻木
+            score += (eff.morale || 0) * (1.3 - powerUrgency * 0.5);
+            score += (eff.goldMod || 0) * 0.025 * (1 + urgency * 2); // 短期金钱 (1000金=25分)
+            score += (eff.enemyMorale || 0) * 0.6;            // 削弱敌方士气
+            // 敌方声望/金钱变化（制裁转移类效果）
+            score -= (eff.enemySupport || 0) * 1.2;           // 敌获同情=己方劣势
+            score -= (eff.enemyGold || 0) * 0.018;            // 赔款转移=损失
+            score -= eff.enemyFreeUnit ? 28 : 0;              // 敌方获赠单位
+
+            // — 风险 —
+            if (eff.risk) {
+                const riskChance = eff.risk.chance || 0;
+                score -= Math.abs(eff.risk.support || 0) * riskChance * 2;
+                score -= Math.abs(eff.risk.morale || 0) * riskChance * (1 + moraleUrgency);
+                if (eff.risk.unitLoss) score -= eff.risk.unitLoss * riskChance * 25;
+            }
+
+            // — 行动封锁 (保留向后兼容) —
+            if (eff.blockActions) {
+                const hasTargets = this._hasValuableActions(player);
+                score -= hasTargets ? 40 : 5;
+            }
+
+            // — 收入归零：价值=放弃的本回合收入 (强者天然更痛)
+            if (eff.incomeZero) {
+                score -= myIncome * 0.008;
+            }
+            // — 收入倍率 —
+            if (eff.incomeMult) {
+                score += myIncome * (eff.incomeMult - 1) * 0.008;
+            }
+
+            // — 持续治疗效果：价值=伤兵缺口×加成率×回合 —
+            if (eff.healRate && eff.healTurns) {
+                const missingHP = player.units.reduce((s, u) => s + Math.max(0, u.stats.health - u.currentHealth), 0);
+                score += missingHP * eff.healRate * eff.healTurns * 0.03;
+            }
+
+            // — 全局治疗 (healAll≥99=全满) —
+            if (eff.healAll) {
+                const missingHP = player.units.reduce((s, u) => s + Math.max(0, u.stats.health - u.currentHealth), 0);
+                const cap = eff.healAll >= 99 ? missingHP : Math.min(missingHP, eff.healAll * player.units.length);
+                score += cap * 0.10; // 1HP ≈ 0.10分
+            }
+
+            // — 免费单位 —
+            if (eff.freeUnit) {
+                const unitCost = (CONFIG.UNIT_TYPES[eff.freeUnit]?.cost || 600);
+                score += unitCost * 0.035; // 免费单位价值略高于等值金币
+            }
+
+            // — 敌方天赋折扣（对己方不利）—
+            if (eff.enemyTalentDiscount) {
+                score -= 12 * (1 - urgency);
+            }
+
+            // — 移动减益 —
+            if (eff.moveDebuff && eff.moveDebuffTurns) {
+                const groundUnits = player.units.filter(u => u.stats.type !== 'AIR').length;
+                score -= groundUnits * eff.moveDebuff * eff.moveDebuffTurns * 4;
+            }
+            // — 招募封锁 —
+            if (eff.recruitBlock && eff.recruitBlockTurns) {
+                score -= eff.recruitBlock.length * eff.recruitBlockTurns * 4;
+            }
+            // — 收入Buff —
+            if (eff.incomeBuff && eff.incomeBuffTurns) {
+                score += myIncome * eff.incomeBuff * eff.incomeBuffTurns * 0.018;
+            }
+
+            // — 双方博弈：预测敌选 → 组合效果 —
+            if (!isUnilateral && predictedEnemyIdx !== null) {
+                const enemyKey = options[predictedEnemyIdx]?.key;
+                const comboKey = `${opt.key}_${enemyKey}`;
+                const combo = event.combos ? event.combos[comboKey] : null;
+                if (combo) {
+                    score += (combo.support || 0) * 1.5;
+                    score += (combo.morale || 0) * (1 + moraleUrgency);
+                    if (combo.unitCostMod && combo.unitCostMod > 0) score -= 35;
+                    if (combo.unitCostMod && combo.unitCostMod < 0) score += 30;
+                    // 拒绝方惩罚（不对称博弈核心）
+                    if (combo.rejectPenalty) {
+                        const rp = combo.rejectPenalty;
+                        const refuseKeys = ['reject', 'refuse', 'deny', 'print', 'might', 'hoard'];
+                        if (refuseKeys.includes(opt.key)) {
+                            let pMult = 1.0;
+                            if (support < -60) pMult = 2.0;
+                            else if (support < -30) pMult = 1.6;
+                            else if (support < 0) pMult = 1.3;
+                            pMult += Math.max(0, (player.betrayalCount || 0)) * 0.15;
+                            score -= Math.abs(rp.support || 0) * 2.5 * pMult;
+                            score -= Math.abs(rp.morale || 0) * (1 + moraleUrgency);
+                            score -= Math.abs(rp.goldMod || 0) * 0.025;
+                        }
+                    }
+                }
+                // 拒绝方单独惩罚 + 接受方道义回报
+                if (event.rejectWhileOtherAccepts) {
+                    const refuseKeys = ['reject', 'refuse', 'deny', 'print', 'might', 'hoard'];
+                    const acceptKeys = ['accept', 'sign', 'stabilize', 'peace', 'admit', 'share'];
+                    if (refuseKeys.includes(opt.key) && acceptKeys.includes(enemyKey)) {
+                        // 声誉惩罚阶梯化：低声望时拒绝代价更大
+                        let penaltyMult = 1.0;
+                        if (support < -60) penaltyMult = 2.0;
+                        else if (support < -30) penaltyMult = 1.6;
+                        else if (support < 0) penaltyMult = 1.3;
+                        penaltyMult += Math.max(0, (player.betrayalCount || 0)) * 0.15;
+                        score -= Math.abs(event.rejectWhileOtherAccepts) * 2.5 * penaltyMult;
+                    }
+                    // 自己接受、敌方拒绝 → 获道义制高点
+                    if (acceptKeys.includes(opt.key) && refuseKeys.includes(enemyKey) && event.acceptWhileOtherRejects) {
+                        const ab = event.acceptWhileOtherRejects;
+                        score += (ab.support || 0) * 2.5;
+                        score += (ab.morale || 0) * (1 + moraleUrgency);
+                    }
+                }
+            }
+
+            // — 人格修正（乘性调整）—
+            const personalityMod = this._calcPersonalityMod(opt.key, event.id, baseBias);
+            score *= personalityMod;
+
+            // — 局势专项 —
+            // 裁军：贷款反攻窗口绝不接受（收入归零=致命）
+            if (event.id === 'disarmament' && this._loanAggressionTurns > 0 && opt.key === 'accept') score = -999;
+            if (event.id === 'financial_summit' && player.talents.economy >= 2 && opt.key === 'stabilize') score *= 1.3;
+            // 制裁事件：己方是优势方时硬扛有吸引力（但有代价）
+            if (event.type === 'sanction' && powerRatio > 1.5 && ['defy', 'refuse'].includes(opt.key)) score *= 1.25;
+            // 制裁事件：己方被碾压时，拒绝制裁雪上加霜
+            if (event.type === 'sanction' && powerRatio < 0.5 && ['defy', 'refuse'].includes(opt.key)) score *= 0.6;
+            // 援助事件：己方是劣势方时接受更有吸引力
+            if (event.type === 'aid' && powerRatio < 0.6 && opt.key === 'accept') score *= 1.4;
+            // 援助事件：拒绝援助（自尊）在优势时更有吸引力
+            if (event.type === 'aid' && powerRatio > 1.5 && opt.key === 'refuse') score *= 1.2;
+
+            if (score > bestScore) { bestScore = score; bestIdx = i; }
+        }
+
+        return bestIdx;
+    }
+
+    // 估算玩家收入
+    _estimatePlayerIncome(player) {
+        if (player.calculateEstimatedIncome) {
+            const est = player.calculateEstimatedIncome(this.game.map);
+            return est.total || 0;
+        }
+        return 0;
+    }
+
+    // 估算玩家综合实力（多维归一化，与 _calcStrength 公式对齐）
+    _estimatePlayerPower(player) {
+        const military = player.units.reduce((s, u) => s + (u.stats?.cost || 150) * (u.currentHealth / (u.stats?.health || 10)), 0);
+        const income = this._estimatePlayerIncome(player);
+        const sMil  = military / 60;
+        const sEco  = income / 18;
+        const sMor  = ((player.morale || 0) + 200) / 3.2;
+        const sGold = (player.money || 0) / 50;
+        const sSup  = ((player.worldSupport || 0) + 100) / 2.5;
+        return sMil * 0.35 + sEco * 0.25 + sMor * 0.20 + sGold * 0.10 + sSup * 0.10;
+    }
+
+    // 是否有值得行动的目标（用于评估blockActions代价）
+    _hasValuableActions(player) {
+        return player.units.some(u => {
+            const tile = this.game.map.getTileAt(u);
+            if (!tile) return false;
+            const enemies = this.game.map.getTilesInRange(tile.q, tile.r, u.stats.range || 1)
+                .filter(t => t.units && t.units.some(eu => eu.owner !== player.id));
+            return enemies.length > 0;
+        });
+    }
+
+    // 预测敌方事件选择
+    _predictEnemyEventChoice(event, enemy, myPlayer) {
+        const enemyPersona = this.game.assignedPersonalities
+            ? CONFIG.AI_PERSONALITIES[this.game.assignedPersonalities[enemy.id]]
+            : null;
+        const enemyBias = enemyPersona ? (enemyPersona.worldEventBias || 0.4) : 0.4;
+        const enemyIncome = this._estimatePlayerIncome(enemy);
+        const myIncome = this._estimatePlayerIncome(myPlayer);
+        let adjBias = enemyBias;
+        if (myIncome > 0 && enemyIncome / myIncome < 0.4) adjBias += 0.2;
+        if (enemy.activeLoan) adjBias -= 0.15;
+        adjBias = Math.max(0, Math.min(1, adjBias));
+
+        // 敌方实力紧急度（用于驱动自然选择倾向）
+        const enemyPower = this._estimatePlayerPower(enemy);
+        const myPower = this._estimatePlayerPower(myPlayer);
+        const enemyRatio = myPower > 0 ? enemyPower / myPower : 2;
+        const enemyPowerUrgency = 1 - Math.min(Math.max(enemyRatio, 0), 2) / 2;
+
+        const options = event.options;
+        let best = 0, bestV = -Infinity;
+        for (let i = 0; i < options.length; i++) {
+            const eff = options[i].effects;
+            // 自然权重：弱者看重声望，强者看重士气
+            const natSupW = 1.5 + enemyPowerUrgency * 1.5;
+            const natMorW = 1.3 - enemyPowerUrgency * 0.5;
+            let v = (eff.support || 0) * natSupW +
+                    (eff.morale || 0) * natMorW +
+                    (eff.goldMod || 0) * 0.025 +
+                    (eff.enemyMorale || 0) * 0.5;
+            if (eff.risk) v -= Math.abs(eff.risk.support || 0) * (eff.risk.chance || 0) * 2;
+            if (eff.blockActions) v -= 15;
+            if (eff.incomeZero) v -= enemyIncome * 0.008;
+            if (eff.incomeMult) v += enemyIncome * (eff.incomeMult - 1) * 0.008;
+            // 敌方获赠单位/金钱对己方不利
+            v -= (eff.enemySupport || 0) * 1.0;
+            v -= (eff.enemyGold || 0) * 0.018;
+            v -= eff.enemyFreeUnit ? 20 : 0;
+            if (eff.recruitBlock && eff.recruitBlockTurns) v -= eff.recruitBlock.length * eff.recruitBlockTurns * 3;
+            if (eff.incomeBuff && eff.incomeBuffTurns) v += enemyIncome * eff.incomeBuff * eff.incomeBuffTurns * 0.018;
+            if (eff.healAll) {
+                const missingHP = enemy.units.reduce((s, u) => s + Math.max(0, u.stats.health - u.currentHealth), 0);
+                const cap = eff.healAll >= 99 ? missingHP : Math.min(missingHP, eff.healAll * enemy.units.length);
+                v += cap * 0.10;
+            }
+            if (eff.freeUnit) {
+                const unitCost = (CONFIG.UNIT_TYPES[eff.freeUnit]?.cost || 600);
+                v += unitCost * 0.035;
+            }
+            // 人格偏好（叠加在自然权重之上）
+            if (enemyBias > 0.65 && ['accept', 'sign', 'stabilize', 'share', 'peace', 'comply', 'pay'].includes(options[i].key)) v += 10;
+            if (enemyBias < 0.35 && ['reject', 'might', 'refuse', 'print', 'defy', 'hoard'].includes(options[i].key)) v += 10;
+            if (v > bestV) { bestV = v; best = i; }
+        }
+        return best;
+    }
+
+    // 人格修正系数（乘性，避免加性碾压）
+    _calcPersonalityMod(optKey, eventId, bias) {
+        const isAggressive = ['reject', 'refuse', 'deny', 'print', 'might', 'hoard', 'defy'].includes(optKey);
+        const isCooperative = ['accept', 'sign', 'stabilize', 'share', 'peace', 'admit', 'comply', 'ceasefire'].includes(optKey);
+        if (bias > 0.65 && isCooperative) return 1.25;   // 外交型偏好合作
+        if (bias > 0.65 && isAggressive) return 0.75;     // 外交型厌恶激进
+        if (bias < 0.35 && isAggressive) return 1.25;     // 激进型偏好激进
+        if (bias < 0.35 && isCooperative) return 0.75;    // 激进型厌恶合作
+        return 1.0;
+    }
+    
+    delay(ms) {
+        // 如果已经负债，更倾向获取短期利益
+        if (player.activeLoan) {
+            adjustedBias -= 0.15;
+        }
+        adjustedBias = Math.max(0, Math.min(1, adjustedBias));
+
+        // 计算每个选项的得分
+        let scores = [];
+        for (let i = 0; i < options.length; i++) {
+            const opt = options[i];
+            let score = 0;
+
+            // 声望影响（权重=adjustedBias）
+            score += adjustedBias * (opt.effects.support || 0) * 2;
+
+            // 士气影响（权重=1-adjustedBias）
+            score += (1 - adjustedBias) * (opt.effects.morale || 0) * 1.5;
+
+            // 金钱影响
+            score += (opt.effects.goldMod || 0) * 0.02;
+
+            // 敌方士气变化
+            score += (opt.effects.enemyMorale || 0) * (1 - adjustedBias) * 0.8;
+
+            // 风险惩罚（AI规避高风险）
+            if (opt.effects.risk) {
+                const expectedLoss = (opt.effects.risk.support || 0) * (opt.effects.risk.chance || 0);
+                score -= Math.abs(expectedLoss) * adjustedBias * 1.2;
+                const expectedMorale = (opt.effects.risk.morale || 0) * (opt.effects.risk.chance || 0);
+                score -= Math.abs(expectedMorale) * 0.3;
+                // 单位损失非常严重
+                if (opt.effects.risk.unitLoss) {
+                    score -= (opt.effects.risk.unitLoss * opt.effects.risk.chance) * 30;
+                }
+            }
+
+            // 人格特别偏好（5种人格各自的事件响应风格）
+            if (this.personality === 'ECONOMY_EMPIRE') {
+                // 经济帝国：高度重视国际合法性与经济稳定
+                // 合作：签协议、稳定货币、接纳、开放、禁运、赔款
+                if (['sign', 'accept', 'stabilize', 'share', 'comply', 'pay', 'peace'].includes(opt.key)) score += 16;
+                if (['refuse', 'deny', 'reject', 'might', 'print', 'defy', 'hoard'].includes(opt.key)) score -= 13;
+            } else if (this.personality === 'ARMOR_RUSH') {
+                // 装甲闪电战：军事优先，短期利益至上，无所谓声望
+                if (['reject', 'might', 'refuse', 'defy', 'deny', 'print'].includes(opt.key)) score += 13;
+                // 但极其厌恶损失单位或削弱军事能力的行为
+                if (['accept', 'comply', 'pay'].includes(opt.key)) score -= 10;
+            } else if (this.personality === 'INFANTRY_TIDE') {
+                // 人海战术：偏好宣传/人道主义路线，利用国际支持维持士气
+                if (['peace', 'justice', 'accept', 'sign', 'share'].includes(opt.key)) score += 10;
+                // 特种兵为核心精锐，避免裁军/禁运削弱突击力量
+                if (['comply', 'pay'].includes(opt.key)) score -= 8;
+                // 人海需要士气，拒绝严重打击士气的选择
+                if (opt.effects && (opt.effects.morale || 0) < -20) score -= 10;
+            } else if (this.personality === 'AIR_BLITZ') {
+                // 空袭主导：进攻性空权至上，厌恶地面部队限制但不惧声望损失
+                if (['reject', 'might', 'defy', 'refuse', 'deny'].includes(opt.key)) score += 13;
+                // 禁运地面单位无所谓（反正主打空军），但禁运航空装备是死穴
+                if (opt.key === 'accept' && opt.effects && opt.effects.recruitBlock) {
+                    const blocks = opt.effects.recruitBlock || [];
+                    if (blocks.includes('BOMBER') || blocks.includes('FIGHTER')) score -= 20;
+                }
+                // 轰炸机/战机是核心，禁止招募是致命的
+            } else if (this.personality === 'ARTILLERY_FOCUS') {
+                // 火力覆盖：务实主义，偏好稳定与远程压制
+                // 稳定环境对炮兵阵地有利
+                if (['stabilize', 'comply', 'ceasefire', 'peace'].includes(opt.key)) score += 12;
+                // 火炮需要工业基础，避免经济崩溃
+                if (['print', 'defy'].includes(opt.key)) score -= 12;
+                // 禁运火炮设施 → 严重威胁
+                if (opt.key === 'accept' && opt.effects && opt.effects.recruitBlock) {
+                    const blocks = opt.effects.recruitBlock || [];
+                    if (blocks.includes('ARTILLERY') || blocks.includes('LIGHT_ARTILLERY')) score -= 20;
+                }
+            } else if (this.personality === 'COMMANDO_OPS') {
+                // 特种作战：暗影中的匕首，极端务实且无视声望
+                if (['reject', 'defy', 'deny', 'might', 'hoard'].includes(opt.key)) score += 15;
+                if (['comply', 'pay', 'accept', 'sign', 'peace'].includes(opt.key)) score -= 14;
+                // 裁军/禁运步兵装备会削弱特种兵招募，绝对不行
+                if (opt.key === 'accept' && opt.effects && opt.effects.recruitBlock) {
+                    const blocks = opt.effects.recruitBlock || [];
+                    if (blocks.includes('TANK') || blocks.includes('HEAVY_TANK') || blocks.includes('ARTILLERY') || blocks.includes('LIGHT_ARTILLERY')) score -= 25;
+                }
+                // 损害士气的选择 — 特种兵依赖高昂士气
+                if (opt.effects && (opt.effects.morale || 0) < -10) score -= 12;
+            } else if (this.personality === 'DIPLOMAT') {
+                // 外交制胜：国际声望即生命线，绝对合作主义者
+                if (['accept', 'sign', 'stabilize', 'share', 'comply', 'peace', 'pay', 'justice'].includes(opt.key)) score += 20;
+                if (['reject', 'defy', 'deny', 'might', 'print', 'hoard', 'refuse'].includes(opt.key)) score -= 20;
+                // 声望惩罚严重的选项 → 外交家无法承受
+                if (opt.effects && (opt.effects.support || 0) < -15) score -= 30;
+            } else if (this.personality === 'GUERRILLA') {
+                // 游击战术：不规则战斗，偏好混乱与短期收益
+                if (['reject', 'defy', 'refuse', 'deny', 'hoard', 'print'].includes(opt.key)) score += 13;
+                // 讨厌赔款/禁运（缺乏正规工业基地，禁运轻炮/特种兵是致命的）
+                if (['comply', 'pay'].includes(opt.key)) score -= 12;
+                // 轻炮禁运 → 游击战核心武器被禁
+                if (opt.key === 'accept' && opt.effects && opt.effects.recruitBlock) {
+                    const blocks = opt.effects.recruitBlock || [];
+                    if (blocks.includes('LIGHT_ARTILLERY') || blocks.includes('ARTILLERY')) score -= 25;
+                }
+                // 援助资金→游击队急需外部资源
+                if (opt.effects && (opt.effects.goldMod || 0) >= 800) score += 10;
+            } else if (this.personality === 'ELITE') {
+                // 精兵路线：保存精锐力量，避免无谓消耗
+                if (['stabilize', 'sign', 'peace', 'accept'].includes(opt.key)) score += 12;
+                if (['print', 'might', 'defy'].includes(opt.key)) score -= 10;
+                // 绝对避免损失单位 — 每一个精锐都极其宝贵
+                if (opt.effects && opt.effects.risk && opt.effects.risk.unitLoss) score -= 50;
+                // 裁军 → 精兵不能裁
+                if (event.id === 'disarmament' && opt.key === 'accept') score -= 30;
+            } else if (this.personality === 'SIEGE') {
+                // 围城攻坚：合法的围城战，遵守交战规则
+                if (['stabilize', 'peace', 'sign', 'comply'].includes(opt.key)) score += 12;
+                if (['print', 'defy', 'might'].includes(opt.key)) score -= 12;
+                // 火炮禁运 → 围城战失去核心打击力
+                if (opt.key === 'accept' && opt.effects && opt.effects.recruitBlock) {
+                    const blocks = opt.effects.recruitBlock || [];
+                    if (blocks.includes('ARTILLERY') || blocks.includes('LIGHT_ARTILLERY')) score -= 30;
+                }
+                // 赔款 → 围城战需要大量炮兵预算
+                if (['pay'].includes(opt.key)) score -= 15;
+            }
+
+            // 针对裁军事件：如果正处贷款反攻窗口，绝不接受裁军
+            if (event.id === 'disarmament' && this._loanAggressionTurns > 0 && opt.key === 'accept') {
+                score -= 100;
+            }
+
+            // 针对金融峰会：如果经济天赋高，偏向稳定
+            if (event.id === 'financial_summit' && (player.talents.economy || 0) >= 2) {
+                if (opt.key === 'stabilize') score += 12;
+            }
+
+            scores.push({ index: i, score });
+        }
+
+        // 选择最高分
+        scores.sort((a, b) => b.score - a.score);
+        return scores[0].index;
     }
     
     delay(ms) {

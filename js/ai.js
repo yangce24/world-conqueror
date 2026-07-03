@@ -101,8 +101,16 @@ class AIPlayer {
             t.isCity && t.owner === null
         );
         
-        // 优先争夺中立城市
-        if (neutralCities.length > 0 && Math.random() < 0.8) {
+        // 【新增逻辑】优先寻找全图的战略中心
+          const strategicFacilities = this.game.map.tiles.filter(t => t.isCity && ['metropolis', 'missile', 'supply'].includes(t.cityType) && t.owner !== this.playerId);
+          if (strategicFacilities.length > 0 && Math.random() < 0.9) {
+               this.strategy = 'ATTACK_CITY';
+               this.strategicTarget = this.findNearestCity(strategicFacilities);
+               return;
+          }
+
+          // 优先争夺中立城市
+          if (neutralCities.length > 0 && Math.random() < 0.8) {
             this.strategy = 'EXPAND';
             this.strategicTarget = this.findNearestCity(neutralCities);
             return;
@@ -139,13 +147,13 @@ class AIPlayer {
         let score = 0;
         
         // 远程单位优先（保护它们）
-        if (unit.range && unit.range > 1) score += 100;
+        if (unit.stats.range && unit.stats.range > 1) score += 100;
         
         // 生命值高的优先
-        score += (unit.health / unit.maxHealth) * 50;
+        score += (unit.currentHealth / unit.stats.health) * 50;
         
         // 火力强的优先
-        score += unit.attack * 2;
+        score += unit.stats.attack * 2;
         
         return score;
     }
@@ -324,7 +332,7 @@ class AIPlayer {
         score *= (1 + this.params.defenseBias);
         
         // 低血单位更倾向待机
-        const healthPercent = (unit.health / unit.maxHealth) * 100;
+        const healthPercent = (unit.currentHealth / unit.stats.health) * 100;
         if (healthPercent < 40) {
             score += 50;
         }
@@ -448,22 +456,34 @@ class AIPlayer {
     
     // 决定招募什么单位
     decideRecruitment(money, city) {
+        const myCities = this.game.map.tiles.filter(t => t.isCity && t.owner === this.playerId);
+        const neutralCities = this.game.map.tiles.filter(t => t.isCity && t.owner === null);
+        
+        // 【关键修复】如果前期存在中立城市尚未被占领，不应该把钱挥霍在基地造重武器上
+        // 因为只有步兵可以占领城市。强制优先造步兵。
+        if (neutralCities.length > 0 && this.strategy === 'EXPAND') {
+            if (money >= 150) return 'INFANTRY';
+        }
+
         // 基地优先招募强力单位
-        if (city.isBase) {
+        if (city.isBase && neutralCities.length <= 1) {
             if (money >= 1200 && Math.random() < 0.3) return 'BOMBER';
             if (money >= 900) return 'HEAVY_TANK';
             if (money >= 600) return 'TANK';
+            if (money >= 350 && Math.random() < 0.4) return 'COMMANDO';
         }
         
         // 根据战略选择
         if (this.strategy === 'DEFEND') {
             // 防守时优先火炮和步兵
             if (money >= 500 && Math.random() < 0.6) return 'ARTILLERY';
+            if (money >= 350 && Math.random() < 0.3) return 'COMMANDO';
             if (money >= 150) return 'INFANTRY';
         } else if (this.strategy === 'ATTACK_CITY' || this.strategy === 'EXPAND') {
             // 进攻时优先坦克
             if (money >= 900 && Math.random() < 0.3) return 'HEAVY_TANK';
             if (money >= 600 && Math.random() < 0.5) return 'TANK';
+            if (money >= 350 && Math.random() < 0.4) return 'COMMANDO';
             if (money >= 150) return 'INFANTRY';
         } else {
             // 平衡招募
@@ -471,6 +491,7 @@ class AIPlayer {
             if (money >= 800 && Math.random() < 0.3) return 'FIGHTER';
             if (money >= 600 && Math.random() < 0.4) return 'TANK';
             if (money >= 500 && Math.random() < 0.3) return 'ARTILLERY';
+            if (money >= 350 && Math.random() < 0.3) return 'COMMANDO';
             if (money >= 150) return 'INFANTRY';
         }
         

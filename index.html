@@ -6,7 +6,7 @@
     <title>世界征服者 - 战场指挥</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;700;900&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Roboto+Condensed:wght@400;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="styles/main.css">
 </head>
 <body>
@@ -14,8 +14,10 @@
         <!-- 顶部指挥条 -->
         <div id="command-bar">
             <div class="command-section left">
-                <div class="player-badge">
-                    <div class="badge-icon"></div>
+                <div class="weather-widget" id="weather-widget" title="战场气象">
+                    <span class="weather-icon" id="weather-icon">☀️</span>
+                    <span class="weather-name" id="weather-name">晴空</span>
+                    <span class="weather-duration" id="weather-duration"></span>
                 </div>
                 <div class="player-info">
                     <div class="player-name" id="current-player">玩家1</div>
@@ -24,11 +26,53 @@
             </div>
             
             <div class="command-section center">
-                <div class="resource-display">
-                    <div class="resource-item gold">
-                        <span class="resource-icon">💰</span>
-                        <span class="resource-value" id="gold-value">1000</span>
+                <div class="strategic-overview" id="strategic-overview">
+                    <div class="talent-flank talent-flank-left" id="talent-flank-red"></div>
+                    <div class="compare-center">
+                        <!-- 行1: 士气对比 -->
+                        <div class="morale-bar" id="morale-bar">
+                            <div class="morale-side morale-red">
+                                <span class="morale-value" id="morale-red-value">0</span>
+                                <span class="morale-tier" id="morale-red-tier">正常</span>
+                            </div>
+                            <div class="morale-track">
+                                <div class="morale-fill-red" id="morale-fill-red"></div>
+                                <div class="morale-fill-blue" id="morale-fill-blue"></div>
+                                <div class="morale-center-line"></div>
+                            </div>
+                            <div class="morale-side morale-blue">
+                                <span class="morale-tier" id="morale-blue-tier">正常</span>
+                                <span class="morale-value" id="morale-blue-value">0</span>
+                            </div>
+                        </div>
+                        <!-- 行2: 经济对比 -->
+                        <div class="econ-bar" id="econ-bar">
+                            <div class="econ-side econ-red">
+                                <span class="econ-gold" id="econ-red-gold">1000</span>
+                                <span class="econ-income" id="econ-red-income">+0</span>
+                            </div>
+                            <div class="econ-track">
+                                <div class="econ-fill-red" id="econ-fill-red"></div>
+                                <div class="econ-fill-blue" id="econ-fill-blue"></div>
+                                <div class="econ-center-line"></div>
+                            </div>
+                            <div class="econ-side econ-blue">
+                                <span class="econ-income" id="econ-blue-income">+0</span>
+                                <span class="econ-gold" id="econ-blue-gold">1000</span>
+                            </div>
+                        </div>
+                        <!-- 行3: 国际声望对比 -->
+                        <div class="world-support-bar" id="world-support-bar">
+                            <div class="ws-side ws-red">
+                                <span class="ws-value" id="ws-red-value">0</span>
+                            </div>
+                            <div class="ws-label">🌍 国际支持度</div>
+                            <div class="ws-side ws-blue">
+                                <span class="ws-value" id="ws-blue-value">0</span>
+                            </div>
+                        </div>
                     </div>
+                    <div class="talent-flank talent-flank-right" id="talent-flank-blue"></div>
                 </div>
             </div>
             
@@ -136,6 +180,42 @@
                     </div>
                 </div>
                 
+                <!-- 战役场景选择 -->
+                <div class="select-scenario" id="scenario-section" style="display:none;">
+                    <div class="group-header">
+                        <span class="color-badge" style="background:#d4a84b;"></span>
+                        <span class="group-title">战役场景</span>
+                    </div>
+                    <select id="scenario-select" class="scenario-select">
+                        <option value="">— 随机地图（自由对战） —</option>
+                    </select>
+                    <div class="scenario-info" id="scenario-info"></div>
+                </div>
+                
+                <!-- 随机地图模式选择 -->
+                <div class="select-mode" id="mode-section">
+                    <div class="group-header">
+                        <span class="color-badge" style="background:#6b8f5e;"></span>
+                        <span class="group-title">随机地图模式</span>
+                    </div>
+                    <div class="select-options mode-options" id="mode-options">
+                        <label class="select-option">
+                            <input type="radio" name="game-mode" value="" checked />
+                            <span class="option-box">
+                                <span class="option-icon">🏔️</span>
+                                <span class="option-text">标准大陆</span>
+                            </span>
+                        </label>
+                        <label class="select-option">
+                            <input type="radio" name="game-mode" value="naval" />
+                            <span class="option-box">
+                                <span class="option-icon">⚓</span>
+                                <span class="option-text">海战群岛</span>
+                            </span>
+                        </label>
+                    </div>
+                </div>
+
                 <div class="select-footer">
                     <button id="start-game-btn" class="start-game-btn">开始游戏</button>
                 </div>
@@ -148,6 +228,32 @@
                 <div class="victory-icon">🏆</div>
                 <h2 class="victory-title" id="victory-title">胜利！</h2>
                 <p class="victory-message" id="victory-message"></p>
+                <div class="chronicle-section" id="chronicle-section">
+                    <h3 class="chronicle-title">📜 战争简史</h3>
+                    <!-- 双方人格刻画 -->
+                    <div class="chronicle-personalities" id="chronicle-personalities"></div>
+                    <!-- 战争标签 -->
+                    <div class="chronicle-tags" id="chronicle-tags"></div>
+                    <!-- 阶段概览 -->
+                    <div class="chronicle-phases" id="chronicle-phases"></div>
+                    <!-- 图表标签切换 -->
+                    <div class="chronicle-tabs" id="chronicle-tabs">
+                        <button class="chronicle-tab active" data-chart="power">综合实力</button>
+                        <button class="chronicle-tab" data-chart="economy">经济</button>
+                        <button class="chronicle-tab" data-chart="military">军力</button>
+                        <button class="chronicle-tab" data-chart="morale">士气</button>
+                        <button class="chronicle-tab" data-chart="worldSupport">国际支持</button>
+                    </div>
+                    <canvas id="chronicle-canvas" class="chronicle-canvas"></canvas>
+                    <!-- 事件时间轴 -->
+                    <div class="chronicle-timeline" id="chronicle-timeline"></div>
+                    <!-- AI 叙事 -->
+                    <div class="chronicle-narrative" id="chronicle-narrative"></div>
+                    <!-- AI 战局分析 -->
+                    <div class="chronicle-ai-analysis" id="chronicle-ai-analysis"></div>
+                    <!-- 统计表 -->
+                    <div class="chronicle-stats" id="chronicle-stats"></div>
+                </div>
                 <button id="restart-btn" class="victory-btn">开始下一局</button>
             </div>
         </div>
@@ -268,15 +374,137 @@
                             <span class="btn-icon">🎖️</span>
                             <span class="btn-text">招募单位</span>
                         </button>
+                        <button id="talent-btn" class="action-btn talent-upgrade" title="主帅天赋">
+                            <span class="btn-icon">⭐</span>
+                            <span class="btn-text">主帅天赋</span>
+                        </button>
+                        <button id="promote-btn" class="action-btn promote" style="display: none;">
+                            <span class="btn-icon">⭐</span>
+                            <span class="btn-text">晋升将领</span>
+                        </button>
+                        <button id="loan-btn" class="action-btn loan-btn" title="战争债券">
+                            <span class="btn-icon">💰</span>
+                            <span class="btn-text">战争债券</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 音频设置卡 -->
+                <div class="info-card audio-card">
+                    <div class="card-header">
+                        <span class="card-icon">🔊</span>
+                        <h3>音频设置</h3>
+                    </div>
+                    <div class="card-body audio-body">
+                        <div class="audio-row">
+                            <span class="audio-label">🎵 音乐</span>
+                            <input type="range" id="music-volume" class="audio-slider" min="0" max="100" value="70" title="背景音乐音量">
+                            <span class="audio-val" id="music-vol-val">70%</span>
+                        </div>
+                        <div class="audio-row">
+                            <span class="audio-label">💥 音效</span>
+                            <input type="range" id="sfx-volume" class="audio-slider" min="0" max="100" value="75" title="战斗音效音量">
+                            <span class="audio-val" id="sfx-vol-val">75%</span>
+                        </div>
+                        <div class="audio-row">
+                            <span class="audio-label">🌫️ 氛围</span>
+                            <input type="range" id="amb-volume" class="audio-slider" min="0" max="100" value="100" title="战场氛围音量（风声/远炮）">
+                            <span class="audio-val" id="amb-vol-val">100%</span>
+                        </div>
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
+    <!-- 天赋面板弹窗 -->
+    <div id="talent-modal" class="talent-modal" style="display:none;">
+        <div class="talent-content">
+            <div class="talent-header">
+                <h2>⭐ 主帅天赋</h2>
+                <span class="talent-close" id="talent-close">✕</span>
+            </div>
+            <div class="talent-grid" id="talent-grid">
+                <!-- JS动态填充 -->
+            </div>
+        </div>
+    </div>
+
+    <!-- 贷款弹窗 -->
+    <div id="loan-modal" class="loan-modal" style="display:none;">
+        <div class="loan-content">
+            <div class="loan-header">
+                <h2>💰 战争债券</h2>
+                <span class="loan-close" id="loan-close">✕</span>
+            </div>
+            <div class="loan-body">
+                <div class="loan-tier-info" id="loan-tier-info">
+                    <span class="loan-tier-label" id="loan-tier-label">优势方</span>
+                    <span class="loan-tier-rate" id="loan-tier-rate">利率 30%</span>
+                </div>
+                <div class="loan-slider-row">
+                    <span class="loan-slider-label">借款金额</span>
+                    <input type="range" id="loan-slider" min="1000" max="5000" step="1000" value="1000">
+                    <span class="loan-slider-val" id="loan-slider-val">1000</span>
+                </div>
+                <div class="loan-details">
+                    <div class="loan-detail-row">
+                        <span>利率</span>
+                        <span id="loan-detail-rate">30%</span>
+                    </div>
+                    <div class="loan-detail-row">
+                        <span>到期总还款</span>
+                        <span id="loan-detail-total">1300</span>
+                    </div>
+                    <div class="loan-detail-row">
+                        <span>每回合还款</span>
+                        <span id="loan-detail-per-turn">260</span>
+                    </div>
+                </div>
+                <p class="loan-warning" id="loan-warning">借款后士气将归零！</p>
+            </div>
+            <div class="loan-actions">
+                <button class="loan-btn cancel" id="loan-cancel">取消</button>
+                <button class="loan-btn confirm" id="loan-confirm">确认借款</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 世界事件选择弹窗 -->
+    <div id="world-event-modal" class="world-event-modal" style="display:none;">
+        <div class="world-event-content">
+            <div class="world-event-header">
+                <div class="world-event-icon">🌍</div>
+                <h2 class="world-event-title" id="we-title">国际事件</h2>
+                <div class="world-event-category" id="we-category"></div>
+            </div>
+            <div class="world-event-description" id="we-description"></div>
+            <div class="world-event-choices" id="we-choices"></div>
+            <div class="world-event-footer">
+                <span class="we-hint">选择将影响国际声望</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- 世界事件结算弹窗 -->
+    <div id="world-event-result" class="world-event-result" style="display:none;">
+        <div class="wer-content">
+            <div class="wer-header">
+                <span class="wer-icon">📋</span>
+                <span class="wer-title" id="wer-title">事件结果</span>
+            </div>
+            <div class="wer-body">
+                <div class="wer-choices" id="wer-choices"></div>
+                <div class="wer-effects" id="wer-effects"></div>
+            </div>
+        </div>
+    </div>
+
     <!-- 游戏脚本 -->
     <script src="js/config.js"></script>
+    <script src="js/scenarios.js"></script>
     <script src="js/utils.js"></script>
+    <script src="js/sound.js"></script>
     <script src="js/map.js"></script>
     <script src="js/unit.js"></script>
     <script src="js/player.js"></script>
@@ -285,6 +513,7 @@
     <script src="js/ai-advanced.js"></script>
     <script src="js/ui.js"></script>
     <script src="js/visual-effects.js"></script>
+    <script src="js/chronicle-ai.js"></script>
     <script src="js/game.js"></script>
     <script src="js/main.js"></script>
 </body>

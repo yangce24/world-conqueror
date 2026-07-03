@@ -1,5 +1,95 @@
 // 地图类
+// ── 地形贴图管理器 ──
+class TileSpriteManager {
+    // sprites[terrain][variant] = Image | null
+    static sprites = {};
+    static loaded = false;
+    static loadedCount = 0;
+    static totalCount = 0;
+    static onAllLoaded = null; // 回调：全部加载完成后触发
+
+    static init() {
+        if (TileSpriteManager.loaded) return;
+        const terrains = ['land', 'water', 'mountain', 'forest'];
+        const variants = [1, 2, 3];
+        TileSpriteManager.totalCount = terrains.length * variants.length;
+        TileSpriteManager.loadedCount = 0;
+
+        terrains.forEach(terrain => {
+            TileSpriteManager.sprites[terrain] = {};
+            variants.forEach(v => {
+                const img = new Image();
+                img.onload = () => {
+                    TileSpriteManager.loadedCount++;
+                    if (TileSpriteManager.loadedCount >= TileSpriteManager.totalCount) {
+                        TileSpriteManager.loaded = true;
+                        console.log('地形贴图已全部加载');
+                        if (TileSpriteManager.onAllLoaded) TileSpriteManager.onAllLoaded();
+                    }
+                };
+                img.onerror = () => {
+                    TileSpriteManager.loadedCount++;
+                    console.warn(`地形贴图加载失败: assets/terrain/${terrain}_${v}.png`);
+                    if (TileSpriteManager.loadedCount >= TileSpriteManager.totalCount) {
+                        TileSpriteManager.loaded = true;
+                        if (TileSpriteManager.onAllLoaded) TileSpriteManager.onAllLoaded();
+                    }
+                };
+                img.src = `assets/terrain/${terrain}_${v}.png`;
+                TileSpriteManager.sprites[terrain][v] = img;
+            });
+        });
+    }
+
+    // 根据坐标确定性选择变体（帧间不变）
+    static getVariant(tile) {
+        let h = tile.q * 374761 + tile.r * 668265;
+        h = (h ^ (h >> 13)) * 1274126177;
+        return 1 + ((h ^ (h >> 16)) & 0x7fffffff) % 3;
+    }
+
+    // 获取格子对应的贴图，失败返回 null
+    static getSprite(tile) {
+        const terrain = tile.terrain;
+        if (!TileSpriteManager.sprites[terrain]) return null;
+        const variant = TileSpriteManager.getVariant(tile);
+        const img = TileSpriteManager.sprites[terrain][variant];
+        if (img && img.complete && img.naturalWidth > 0) return img;
+        return null;
+    }
+}
+
 class GameMap {
+    // 城市图标缓存
+    static cityIcons = {};
+    static flagIcon = null;
+    static iconsLoaded = false;
+
+    static initCityIcons() {
+        if (GameMap.iconsLoaded) return;
+        const types = ['normal', 'industrial', 'airport', 'base', 'missile', 'supply', 'metropolis', 'port'];
+        let loaded = 0;
+        types.forEach(type => {
+            const img = new Image();
+            img.onload = () => {
+                loaded++;
+                if (loaded >= types.length) console.log('城市图标已全部加载');
+            };
+            img.onerror = () => {
+                loaded++;
+                console.warn(`城市图标加载失败: assets/city_icons/${type === 'port' ? 'port' : 'city_' + type}.png，回退矢量`);
+            };
+            img.src = `assets/city_icons/${type === 'port' ? 'port' : 'city_' + type}.png`;
+            GameMap.cityIcons[type] = img;
+        });
+        // 所有者旗帜
+        GameMap.flagIcon = new Image();
+        GameMap.flagIcon.onload = () => console.log('旗帜图标已加载');
+        GameMap.flagIcon.onerror = () => console.warn('旗帜图标加载失败，回退矢量');
+        GameMap.flagIcon.src = 'assets/city_icons/owner_flag.png';
+        GameMap.iconsLoaded = true;
+    }
+
     constructor(cols, rows) {
         this.cols = cols;
         this.rows = rows;
@@ -57,6 +147,214 @@ class GameMap {
         
         // 最后步：为每个地块生成固定的收入值
         this.generateTileIncome();
+
+        // 第5.5步：区域分层结构（安全区 / 缓冲区 / 中央争夺区）
+        this.applyZoneStructure();
+
+        // 第6步：平衡双方经济潜力（保全争夺区结构）
+        this.balanceEconomicPotential();
+    }
+
+    // 从战役场景生成地图
+    generateFromScenario(scenario) {
+        // 清空构造函数中 generate() 产生的随机地图数据
+        this.tiles = [];
+
+        const mapCfg = scenario.map;
+        const fixedTiles = (mapCfg.fixedTiles || []).map(t => {
+            // 支持网格坐标 (col, row) 自动转换为轴向坐标 (q, r)
+            const r = t.r !== undefined ? t.r : t.row;
+            const q = t.q !== undefined ? t.q : (t.col - Math.floor(r / 2));
+            return { ...t, q, r };
+        });
+        // 收集需要设为城市的坐标集合
+        const fixedCityCoords = new Set(
+            fixedTiles.filter(t => t.cityType).map(t => `${t.q},${t.r}`)
+        );
+
+        // 第1步：初始化地形（支持 terrainGrid 完全固定地形）
+        const hasFixedTerrain = mapCfg.terrainGrid && mapCfg.terrainGrid.length > 0;
+        if (hasFixedTerrain) {
+            console.warn(`[战役·地图] 使用完全固定地形 (terrainGrid, ${mapCfg.terrainGrid[0].length}×${mapCfg.terrainGrid.length})`);
+            this.generateFromTerrainGrid(mapCfg.terrainGrid);
+        } else {
+            console.log('[战役] 使用随机地形 + 固定地块叠加');
+            for (let r = 0; r < this.rows; r++) {
+                for (let q = 0; q < this.cols; q++) {
+                    const tile = {
+                        q: q - Math.floor(r / 2),
+                        r: r,
+                        terrain: this.generateTerrain(q, r),
+                        owner: null,
+                        units: [],
+                        isCity: false,
+                        isBase: false,
+                        captureProgress: 0,
+                        maxCaptureProgress: 0,
+                        capturingPlayer: null,
+                        income: 0
+                    };
+                    this.tiles.push(tile);
+                }
+            }
+
+            // 第2步：地形平滑（仅随机地形需要）
+            for (let i = 0; i < 2; i++) {
+                this.smoothTerrain();
+            }
+            this.generateMountainRanges();
+            this.cleanIsolatedTerrain();
+            this.expandWaterClusters();
+        }
+
+        // 第3步：覆盖固定地块（城市 / 基地 / 特殊地形）
+        console.log(`[战役] 应用 ${fixedTiles.length} 个固定地块`);
+        for (const ft of fixedTiles) {
+            const tile = this.getTile(ft.q, ft.r);
+            if (!tile) continue;
+            if (ft.terrain) tile.terrain = ft.terrain;
+            if (ft.cityType) {
+                tile.isCity = true;
+                tile.cityType = ft.cityType;
+                if (ft.cityType === 'base') {
+                    tile.isBase = true;
+                    tile.baseOwner = ft.baseOwner;
+                    tile.owner = ft.owner;
+                    tile.maxCaptureProgress = CONFIG.CAPTURE ? CONFIG.CAPTURE.BASE_DURABILITY : 20;
+                } else {
+                    tile.maxCaptureProgress = CONFIG.CAPTURE ? CONFIG.CAPTURE.CITY_DURABILITY : 10;
+                }
+            }
+            if (ft.owner !== undefined) tile.owner = ft.owner;
+            if (ft.baseOwner !== undefined) {
+                tile.baseOwner = ft.baseOwner;
+                tile.isBase = true;
+            }
+        }
+
+        // 第4步：生成额外随机城市（仅随机地形场景才需要）
+        if (!hasFixedTerrain) {
+            this.generateCitiesExcluding(fixedCityCoords);
+        }
+
+        // 第4.5步：领土填充
+        this.assignScenarioTerritory();
+
+        // 第5步：验证路径（仅随机地图，固定地形跳过——避免破坏预设的河流/海峡布局）
+        if (!hasFixedTerrain) {
+            this.validateStrategicPaths();
+        }
+
+        // 第6步：生成收入
+        this.generateTileIncome();
+
+        // 第7步：区域结构与经济平衡 —— 仅对随机地图生效，固定地形场景跳过（避免破坏预设布局）
+        if (!hasFixedTerrain) {
+            this.applyZoneStructure();
+            this.balanceEconomicPotential();
+        } else {
+            console.log('[战役] 跳过区域结构/经济平衡（固定地形场景）');
+        }
+    }
+
+    // 从 terrainGrid 字符串数组生成固定地形
+    generateFromTerrainGrid(grid) {
+        const terrainMap = {
+            'G': 'land', 'g': 'land',
+            'F': 'forest', 'f': 'forest',
+            'M': 'mountain', 'm': 'mountain',
+            'W': 'water', 'w': 'water',
+            '.': 'land'
+        };
+        for (let r = 0; r < this.rows; r++) {
+            const row = (grid[r] || '');
+            for (let col = 0; col < this.cols; col++) {
+                const ch = col < row.length ? row[col] : 'G';
+                const terrain = terrainMap[ch] || 'land';
+                const tile = {
+                    q: col - Math.floor(r / 2),
+                    r: r,
+                    terrain: terrain,
+                    owner: null,
+                    units: [],
+                    isCity: false,
+                    isBase: false,
+                    captureProgress: 0,
+                    maxCaptureProgress: 0,
+                    capturingPlayer: null,
+                    income: 0
+                };
+                this.tiles.push(tile);
+            }
+        }
+    }
+
+    // 从己方城市洪泛填充领土所有权（让每个可通行的六边形归属于最近己方城市）
+    // 战役模式在 endTurn 中每回合调用，保持领土描边紧跟战线
+    assignScenarioTerritory() {
+        // 使用所有己方城市作为"引力源"（不仅仅是基地）
+        const ownedCities = this.tiles.filter(t => t.isCity && t.owner !== null && t.owner !== undefined);
+        if (ownedCities.length === 0) return;
+        console.log(`[领土] 重新分配领土，己方城市: ${ownedCities.length}`);
+
+        const landTiles = this.tiles.filter(t => t.terrain !== 'water');
+        let assigned = 0;
+
+        // 对每个非城市非基地地形地块，分配到最近的己方城市
+        for (const tile of landTiles) {
+            if (tile.isCity || tile.isBase) continue;
+
+            let bestCity = null, bestDist = Infinity;
+            for (const city of ownedCities) {
+                const d = Utils.hexDistance(tile.q, tile.r, city.q, city.r);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestCity = city;
+                } else if (d === bestDist && bestCity && bestCity.owner !== city.owner) {
+                    // 等距且归属不同 → 设为中立
+                    bestCity = null;
+                }
+            }
+            if (bestCity) {
+                tile.owner = bestCity.owner;
+                assigned++;
+            } else {
+                tile.owner = null;
+            }
+        }
+
+        console.log(`[领土] 分配完成: ${assigned} 个地块着色，红方=${landTiles.filter(t=>t.owner===0&&!t.isCity&&!t.isBase).length}, 蓝方=${landTiles.filter(t=>t.owner===1&&!t.isCity&&!t.isBase).length}, 中立=${landTiles.filter(t=>t.owner===null&&!t.isCity&&!t.isBase).length}`);
+    }
+
+    // 生成城市但排除已固定的坐标
+    generateCitiesExcluding(excludeSet) {
+        const baseCount = 0; // 基地由场景固定，不再随机生成
+        const cityCountTarget = Math.floor(this.cols * this.rows * 0.11);
+        const types = ['normal', 'normal', 'normal', 'industrial', 'airport', 'supply', 'missile'];
+        let attempts = 0;
+        const minDistrict = 3;
+
+        while (this.tiles.filter(t => t.isCity).length < cityCountTarget && attempts < 500) {
+            attempts++;
+            const t = this.tiles[Math.floor(Math.random() * this.tiles.length)];
+            const key = `${t.q},${t.r}`;
+            if (t.isCity || t.isBase || excludeSet.has(key)) continue;
+            if (t.terrain === 'water') continue;
+
+            // 避让已固定的城市
+            let tooClose = false;
+            for (const ck of excludeSet) {
+                const [cq, cr] = ck.split(',').map(Number);
+                if (Math.abs(t.q - cq) + Math.abs(t.r - cr) < minDistrict) {
+                    tooClose = true; break;
+                }
+            }
+            if (tooClose) continue;
+
+            t.isCity = true;
+            t.cityType = types[Math.floor(Math.random() * types.length)];
+            t.maxCaptureProgress = CONFIG.CAPTURE ? CONFIG.CAPTURE.CITY_DURABILITY : 10;
+        }
     }
     
     // 为每个地块生成固定的收入值
@@ -78,7 +376,397 @@ class GameMap {
             }
         });
     }
-    
+
+    // 区域分层结构：安全区（基地周边）→ 缓冲区 → 中央争夺区
+    // 保障前期稳定收入 55-70%，中央争夺区占 30-45%
+    applyZoneStructure() {
+        const cfg = CONFIG.ZONE;
+        if (!cfg || !cfg.ENABLED) return;
+
+        const bases = this.tiles.filter(t => t.isBase);
+        if (bases.length !== 2) return;
+
+        const base0 = bases.find(b => b.owner === 0);
+        const base1 = bases.find(b => b.owner === 1);
+        if (!base0 || !base1) return;
+
+        const safeRadius = cfg.SAFE_RADIUS || 3;
+        const contestedMargin = cfg.CONTESTED_MARGIN || 2;
+        const targetMin = cfg.CONTESTED_INCOME_MIN || 0.30;
+        const targetMax = cfg.CONTESTED_INCOME_MAX || 0.45;
+        const minCityDist = cfg.MIN_CITY_DISTANCE || 2;
+
+        // 区域分类
+        const safeTiles = [];
+        const contestedTiles = [];
+        const bufferTiles = [];
+
+        for (const tile of this.tiles) {
+            if (tile.terrain === CONFIG.TERRAIN.WATER) continue;
+            if (tile.isBase) continue;
+
+            const d0 = Utils.hexDistance(tile.q, tile.r, base0.q, base0.r);
+            const d1 = Utils.hexDistance(tile.q, tile.r, base1.q, base1.r);
+
+            if (d0 <= safeRadius || d1 <= safeRadius) {
+                safeTiles.push(tile);
+            } else if (Math.abs(d0 - d1) <= contestedMargin) {
+                contestedTiles.push(tile);
+            } else {
+                bufferTiles.push(tile);
+            }
+        }
+
+        const tileInc = (t) => t.isCity ? ((CONFIG.CITY_CONFIG[t.cityType] || {}).income || 0) : (t.income || 0);
+        const cityInc = (t) => t.isCity ? ((CONFIG.CITY_CONFIG[t.cityType] || {}).income || 0) : 0;
+
+        const allTiles = [...safeTiles, ...contestedTiles, ...bufferTiles];
+        const totalInc = allTiles.reduce((s, t) => s + tileInc(t), 0);
+        if (totalInc === 0) return;
+
+        const contestedInc = contestedTiles.reduce((s, t) => s + tileInc(t), 0);
+        const contestedCityInc = contestedTiles.reduce((s, t) => s + cityInc(t), 0);
+        const safeInc = safeTiles.reduce((s, t) => s + tileInc(t), 0);
+        const contestedRatio = contestedInc / totalInc;
+        const safeRatio = safeInc / totalInc;
+
+        console.log(`[区域结构] 安全区 ${(safeRatio * 100).toFixed(1)}% | 争夺区 ${(contestedRatio * 100).toFixed(1)}% (城市${contestedCityInc}) | 目标 ${targetMin * 100}-${targetMax * 100}%`);
+
+        if (contestedRatio >= targetMin && contestedRatio <= targetMax) {
+            console.log(`[区域结构] 争夺区占比在目标范围内，无需调整`);
+            return;
+        }
+
+        if (contestedRatio < targetMin) {
+            // 争夺区收入不足 → 升级已有城市 / 在争夺区新建城市
+            let needInc = totalInc * targetMin - contestedInc;
+            console.log(`[区域结构] 争夺区收入不足，需增加 ${Math.ceil(needInc)} 金`);
+
+            // 策略1：升级争夺区内机场/工业城市为普通城市（保护最少保留数）
+            const contestedCities = contestedTiles.filter(t => t.isCity);
+            const airInContest = contestedCities.filter(t => t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+            const indInContest = contestedCities.filter(t => t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+            const minAir = (CONFIG.BALANCE && CONFIG.BALANCE.MIN_AIRPORT) || 1;
+            const minInd = (CONFIG.BALANCE && CONFIG.BALANCE.MIN_INDUSTRIAL) || 1;
+            const safeAirUp = Math.max(0, airInContest.length - minAir);
+            const safeIndUp = Math.max(0, indInContest.length - minInd);
+            const upgradeList = [
+                ...airInContest.slice(0, safeAirUp),
+                ...indInContest.slice(0, safeIndUp)
+            ];
+
+            for (const tile of upgradeList) {
+                if (needInc <= 0) break;
+                const oldInc = CONFIG.CITY_CONFIG[tile.cityType].income;
+                tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+                const newInc = CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].income;
+                needInc -= (newInc - oldInc);
+                console.log(`[区域结构] 争夺区(${tile.q},${tile.r}) ${CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].name}(+${newInc - oldInc})`);
+            }
+
+            // 策略2：在争夺区空地新建城市
+            if (needInc > 0) {
+                const citySet = new Set(this.tiles.filter(t => t.isCity || t.isBase));
+                const candidates = contestedTiles.filter(t => {
+                    if (t.isCity || t.isBase) return false;
+                    if (t.terrain !== CONFIG.TERRAIN.LAND && t.terrain !== CONFIG.TERRAIN.FOREST) return false;
+                    for (const ct of citySet) {
+                        if (Utils.hexDistance(t.q, t.r, ct.q, ct.r) < minCityDist) return false;
+                    }
+                    return true;
+                });
+
+                // 按战略评分排序
+                candidates.sort((a, b) => this.calculateStrategicScore(b) - this.calculateStrategicScore(a));
+
+                for (const tile of candidates) {
+                    if (needInc <= 0) break;
+
+                    tile.isCity = true;
+                    // 多样化新建城市类型：80%普通 10%工业 10%机场
+                    const typeRand = Math.random();
+                    if (typeRand < 0.8) {
+                        tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+                    } else if (typeRand < 0.9) {
+                        tile.cityType = CONFIG.CITY_TYPES.INDUSTRIAL;
+                    } else {
+                        tile.cityType = CONFIG.CITY_TYPES.AIRPORT;
+                    }
+                    tile.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+                    citySet.add(tile);
+                    const newCityInc = CONFIG.CITY_CONFIG[tile.cityType].income;
+                    needInc -= newCityInc;
+                    console.log(`[区域结构] 争夺区(${tile.q},${tile.r}) 新建${CONFIG.CITY_CONFIG[tile.cityType].name}(+${newCityInc})`);
+                }
+            }
+
+            // 策略3：缓冲区边缘城市升级（保护最少保留数）
+            if (needInc > 0) {
+                const bufferCities = bufferTiles.filter(t => t.isCity);
+                const bufAir = bufferCities.filter(t => t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                const bufInd = bufferCities.filter(t => t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+                const safeBufAir = Math.max(0, bufAir.length - minAir);
+                const safeBufInd = Math.max(0, bufInd.length - minInd);
+                const bufUpgrade = [
+                    ...bufAir.slice(0, safeBufAir),
+                    ...bufInd.slice(0, safeBufInd)
+                ];
+                for (const tile of bufUpgrade) {
+                    if (needInc <= 0) break;
+                    const oldInc = CONFIG.CITY_CONFIG[tile.cityType].income;
+                    tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+                    needInc -= (CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].income - oldInc);
+                    console.log(`[区域结构] 缓冲区(${tile.q},${tile.r}) 升级为普通城市(+${CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].income - oldInc})`);
+                }
+            }
+
+        } else {
+            // 争夺区收入过高 → 降级 / 移除争夺区城市
+            let excessInc = contestedInc - totalInc * targetMax;
+            console.log(`[区域结构] 争夺区收入过高，需减少 ${Math.ceil(excessInc)} 金`);
+
+            const contestedCities = contestedTiles.filter(t => t.isCity);
+
+            // 策略1：普通城市降级为工业/机场（保留 MIN_NORMAL）
+            const normals = contestedCities.filter(t => t.cityType === CONFIG.CITY_TYPES.NORMAL);
+            const minNor = (CONFIG.BALANCE && CONFIG.BALANCE.MIN_NORMAL) || 2;
+            const safeNorDown = Math.max(0, normals.length - minNor);
+            const toDowngrade = normals.slice(0, safeNorDown);
+            for (const tile of toDowngrade) {
+                if (excessInc <= 0) break;
+                const oldInc = CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].income;
+                const newType = Math.random() < 0.5 ? CONFIG.CITY_TYPES.INDUSTRIAL : CONFIG.CITY_TYPES.AIRPORT;
+                const newInc = CONFIG.CITY_CONFIG[newType].income;
+                tile.cityType = newType;
+                excessInc -= (oldInc - newInc);
+                console.log(`[区域结构] 争夺区(${tile.q},${tile.r}) normal → ${newType}(-${oldInc - newInc})`);
+            }
+
+            // 策略2：移除争夺区边缘城市（保留 MIN_AIRPORT / MIN_INDUSTRIAL）
+            if (excessInc > 0) {
+                const centerQ = (base0.q + base1.q) / 2;
+                const centerR = (base0.r + base1.r) / 2;
+                const allAir = contestedCities.filter(t => t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                const allInd = contestedCities.filter(t => t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+                const safeRemoveAir = Math.max(0, allAir.length - minAir);
+                const safeRemoveInd = Math.max(0, allInd.length - minInd);
+                const lowValue = [
+                    ...allAir.slice(0, safeRemoveAir),
+                    ...allInd.slice(0, safeRemoveInd)
+                ].sort((a, b) => {
+                    const da = Utils.hexDistance(a.q, a.r, centerQ, centerR);
+                    const db = Utils.hexDistance(b.q, b.r, centerQ, centerR);
+                    return db - da;
+                });
+
+                for (const tile of lowValue) {
+                    if (excessInc <= 0) break;
+                    const removedInc = CONFIG.CITY_CONFIG[tile.cityType].income;
+                    tile.isCity = false;
+                    tile.cityType = null;
+                    tile.maxCaptureProgress = 0;
+                    excessInc -= removedInc;
+                    console.log(`[区域结构] 争夺区(${tile.q},${tile.r}) 移除城市(-${removedInc})`);
+                }
+            }
+        }
+
+        const finalContested = contestedTiles.reduce((s, t) => s + tileInc(t), 0);
+        const finalTotal = allTiles.reduce((s, t) => s + tileInc(t), 0);
+        console.log(`[区域结构] 调整完成：争夺区 ${(finalContested / finalTotal * 100).toFixed(1)}%`);
+    }
+
+    // 经济平衡：缩小双方自然扩张区的收入潜能差距
+    balanceEconomicPotential() {
+        const cfg = CONFIG.BALANCE;
+        if (!cfg) return;
+
+        const bases = this.tiles.filter(t => t.isBase);
+        if (bases.length !== 2) return;
+
+        const base0 = bases.find(b => b.owner === 0);
+        const base1 = bases.find(b => b.owner === 1);
+        if (!base0 || !base1) return;
+
+        // 按到基地的距离划分半场（等距地块不归属任何一方）
+        const half0 = [];
+        const half1 = [];
+
+        for (const tile of this.tiles) {
+            if (tile.terrain === CONFIG.TERRAIN.WATER) continue;
+            if (tile.isBase) continue;
+
+            const d0 = Utils.hexDistance(tile.q, tile.r, base0.q, base0.r);
+            const d1 = Utils.hexDistance(tile.q, tile.r, base1.q, base1.r);
+
+            if (d0 < d1) half0.push(tile);
+            else if (d1 < d0) half1.push(tile);
+        }
+
+        // 计算单个地块收入
+        const tileIncome = (tile) => {
+            if (tile.isCity) return (CONFIG.CITY_CONFIG[tile.cityType] && CONFIG.CITY_CONFIG[tile.cityType].income) || 0;
+            return tile.income || 0;
+        };
+        const cityIncome = (tile) => {
+            if (tile.isCity) return (CONFIG.CITY_CONFIG[tile.cityType] && CONFIG.CITY_CONFIG[tile.cityType].income) || 0;
+            return 0;
+        };
+
+        const income0 = half0.reduce((s, t) => s + tileIncome(t), 0);
+        const income1 = half1.reduce((s, t) => s + tileIncome(t), 0);
+        const cityInc0 = half0.reduce((s, t) => s + cityIncome(t), 0);
+        const cityInc1 = half1.reduce((s, t) => s + cityIncome(t), 0);
+
+        const diff = Math.abs(income0 - income1);
+        const threshold = cfg.THRESHOLD || 300;
+
+        if (diff <= threshold) {
+            console.log(`[经济平衡] 红方 ${income0} 金 vs 蓝方 ${income1} 金，差值 ${diff} ≤ ${threshold}，无需调整`);
+            return;
+        }
+
+        console.log(`[经济平衡] 红方 ${income0} 金 (城市${cityInc0}) vs 蓝方 ${income1} 金 (城市${cityInc1})，差值 ${diff} > ${threshold}，开始调整...`);
+
+        let disHalf, advHalf, disIncome, advIncome, disName, advName;
+        if (income0 < income1) {
+            disHalf = half0; advHalf = half1;
+            disIncome = income0; advIncome = income1;
+            disName = '红方'; advName = '蓝方';
+        } else {
+            disHalf = half1; advHalf = half0;
+            disIncome = income1; advIncome = income0;
+            disName = '蓝方'; advName = '红方';
+        }
+
+        let gap = advIncome - disIncome;
+
+        const minInd = cfg.MIN_INDUSTRIAL || 1;
+        const minAir = cfg.MIN_AIRPORT || 1;
+        const minNor = cfg.MIN_NORMAL || 2;
+
+        // 统计各半场城市类型数量
+        const countByType = (half, type) => half.filter(t => t.isCity && t.cityType === type).length;
+
+        // 计算安全升级/降级上限（争夺区排序：升级优先争夺区，降级避开争夺区）
+        const zoneCfg = CONFIG.ZONE;
+        const safeR = zoneCfg && zoneCfg.SAFE_RADIUS ? zoneCfg.SAFE_RADIUS : 4;
+        const contestM = zoneCfg && zoneCfg.CONTESTED_MARGIN ? zoneCfg.CONTESTED_MARGIN : 4;
+        const isContestedTile = (tile) => {
+            if (tile.isBase) return false;
+            const d0 = Utils.hexDistance(tile.q, tile.r, base0.q, base0.r);
+            const d1 = Utils.hexDistance(tile.q, tile.r, base1.q, base1.r);
+            if (d0 <= safeR || d1 <= safeR) return false;
+            return Math.abs(d0 - d1) <= contestM;
+        };
+
+        const getUpgradeList = (half) => {
+            const airports = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+            const industrials = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+            // 争夺区优先升级 → 同时增加争夺区收入
+            airports.sort((a, b) => (isContestedTile(b) ? 1 : 0) - (isContestedTile(a) ? 1 : 0));
+            industrials.sort((a, b) => (isContestedTile(b) ? 1 : 0) - (isContestedTile(a) ? 1 : 0));
+            const safeAir = Math.max(0, airports.length - minAir);
+            const safeInd = Math.max(0, industrials.length - minInd);
+            return [
+                ...airports.slice(0, safeAir),
+                ...industrials.slice(0, safeInd)
+            ];
+        };
+
+        const getDowngradeList = (half) => {
+            const normals = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.NORMAL);
+            // 非争夺区优先降级 → 保护争夺区收入
+            normals.sort((a, b) => (isContestedTile(a) ? 1 : 0) - (isContestedTile(b) ? 1 : 0));
+            const safeNor = Math.max(0, normals.length - minNor);
+            return normals.slice(0, safeNor);
+        };
+
+        // 交替升级弱势方 / 降级强势方，各轮一次，分担转换负担
+        const disUpList = cfg.CITY_UPGRADE ? getUpgradeList(disHalf) : [];
+        const advDownList = cfg.CITY_DOWNGRADE ? getDowngradeList(advHalf) : [];
+
+        let disIdx = 0;
+        let advIdx = 0;
+        let upgradedDis = 0;
+        let downgradedAdv = 0;
+
+        while (gap > threshold && (disIdx < disUpList.length || advIdx < advDownList.length)) {
+            // 弱势方升级一次
+            if (disIdx < disUpList.length && gap > threshold) {
+                const tile = disUpList[disIdx++];
+                const oldType = tile.cityType;
+                const oldInc = CONFIG.CITY_CONFIG[oldType].income;
+                tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+                const newInc = CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].income;
+                gap -= (newInc - oldInc);
+                disIncome += (newInc - oldInc);
+                upgradedDis++;
+                console.log(`[经济平衡] ${disName} (${tile.q},${tile.r}) ${oldType}(${oldInc}) → normal(${newInc})，差 -${newInc - oldInc}金`);
+            }
+
+            // 强势方降级一次
+            if (advIdx < advDownList.length && gap > threshold) {
+                const tile = advDownList[advIdx++];
+                const oldInc = CONFIG.CITY_CONFIG[CONFIG.CITY_TYPES.NORMAL].income;
+                const newType = Math.random() < 0.5 ? CONFIG.CITY_TYPES.INDUSTRIAL : CONFIG.CITY_TYPES.AIRPORT;
+                const newInc = CONFIG.CITY_CONFIG[newType].income;
+                tile.cityType = newType;
+                gap -= (oldInc - newInc);
+                advIncome -= (oldInc - newInc);
+                downgradedAdv++;
+                console.log(`[经济平衡] ${advName} (${tile.q},${tile.r}) normal(${oldInc}) → ${newType}(${newInc})，差 -${oldInc - newInc}金`);
+            }
+        }
+
+        if (upgradedDis > 0) console.log(`[经济平衡] ${disName} 共升级 ${upgradedDis} 个城市`);
+        if (downgradedAdv > 0) console.log(`[经济平衡] ${advName} 共降级 ${downgradedAdv} 个城市`);
+
+        // 地形收入补足：消除剩余差距
+        if (cfg.TERRAIN_NORMALIZE && gap > threshold) {
+            const terrainRange = CONFIG.INCOME.TERRAIN;
+            const disTerrain = disHalf.filter(t => !t.isCity && !t.isBase);
+
+            disTerrain.sort((a, b) => {
+                const rA = terrainRange[a.terrain];
+                const rB = terrainRange[b.terrain];
+                const roomA = rA ? rA[1] - a.income : 0;
+                const roomB = rB ? rB[1] - b.income : 0;
+                return roomB - roomA;
+            });
+
+            let terrainAdjusted = 0;
+            for (const tile of disTerrain) {
+                if (gap <= threshold) break;
+
+                const range = terrainRange[tile.terrain];
+                if (!range || tile.income >= range[1]) continue;
+
+                const maxInc = range[1] - tile.income;
+                const increase = Math.min(maxInc, gap);
+                tile.income += increase;
+                gap -= increase;
+                disIncome += increase;
+                terrainAdjusted += increase;
+            }
+
+            if (terrainAdjusted > 0) {
+                console.log(`[经济平衡] ${disName} 地形收入共提升 ${terrainAdjusted} 金`);
+            }
+        }
+
+        // 输出最终结果与各类型保留数
+        const finalRed = (income0 < income1) ? disIncome : advIncome;
+        const finalBlue = (income0 < income1) ? advIncome : disIncome;
+        const r0Ind = countByType(half0, CONFIG.CITY_TYPES.INDUSTRIAL);
+        const r0Air = countByType(half0, CONFIG.CITY_TYPES.AIRPORT);
+        const r0Nor = countByType(half0, CONFIG.CITY_TYPES.NORMAL);
+        const r1Ind = countByType(half1, CONFIG.CITY_TYPES.INDUSTRIAL);
+        const r1Air = countByType(half1, CONFIG.CITY_TYPES.AIRPORT);
+        const r1Nor = countByType(half1, CONFIG.CITY_TYPES.NORMAL);
+        console.log(`[经济平衡] 完成：红方 ${finalRed} 金 (工业${r0Ind} 机场${r0Air} 普通${r0Nor}) vs 蓝方 ${finalBlue} 金 (工业${r1Ind} 机场${r1Air} 普通${r1Nor})，差值 ${gap} 金`);
+    }
+
     // 地形平滑算法（cellular automata）
     smoothTerrain() {
         const changes = [];
@@ -338,8 +1026,43 @@ class GameMap {
     
     // 生成城市（带最小间距约束）
     generateCities() {
-        const minDistance = 3; // 城市最小间距（从3降为2，允许更多城市）
-        const landTiles = this.tiles.filter(t => t.terrain === CONFIG.TERRAIN.LAND);
+        const minDistance = 2; // 城市最小间距
+        const landTiles = this.tiles.filter(t => t.terrain === CONFIG.TERRAIN.LAND || t.terrain === CONFIG.TERRAIN.FOREST);
+
+        const cities = [];
+
+        // -- 生成中立战略设施 --
+        const centerQStr = Math.floor(this.cols / 2) - Math.floor(Math.floor(this.rows / 2) / 2);
+        const centerRStr = Math.floor(this.rows / 2);
+
+        // 中央中立战略设施一局只生成一个
+        const possibleFacilities = [CONFIG.CITY_TYPES.METROPOLIS, CONFIG.CITY_TYPES.MISSILE, CONFIG.CITY_TYPES.SUPPLY];
+        const facIndex = Math.floor(Math.random() * possibleFacilities.length);
+        const facilities = [possibleFacilities[facIndex]];
+        
+        let centerTiles = landTiles.map(t => ({
+            tile: t,
+            dist: Utils.hexDistance(t.q, t.r, centerQStr, centerRStr) // Requires Utils
+        })).sort((a, b) => a.dist - b.dist);
+        
+        for(let fac of facilities) {
+            for(let ct of centerTiles) {
+                let t = ct.tile;
+                let tooClose = false;
+                for(const city of cities) {
+                    if(Utils.hexDistance(t.q, t.r, city.q, city.r) < 3) {
+                        tooClose = true; break;
+                    }
+                }
+                if(!tooClose && !t.isCity) {
+                    t.isCity = true;
+                    t.cityType = fac;
+                    t.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY * 1.5;
+                    cities.push(t);
+                    break;
+                }
+            }
+        }
         
         // 为每个地块计算战略价值评分
         const tilesWithScore = landTiles.map(tile => ({
@@ -349,8 +1072,6 @@ class GameMap {
         
         // 按战略价值排序（高分优先）
         tilesWithScore.sort((a, b) => b.score - a.score);
-        
-        const cities = [];
         
         for (const { tile, score } of tilesWithScore) {
             // 检查与现有城市的距离
@@ -364,14 +1085,28 @@ class GameMap {
             }
             
             // 战略位置更容易生成城市（高分地块概率更高）
-            const baseChance = 0.12; // 提高基础生成概率
-            const scoreBonus = score * 0.04; // 增强战略分数对生成概率的加成
-            const finalChance = Math.min(baseChance + scoreBonus, 0.35); // 提高上限
+            const baseChance = 0.18; // 提高基础生成概率
+            const scoreBonus = score * 0.05; // 增强战略分数对生成概率的加成
+            const finalChance = Math.min(baseChance + scoreBonus, 0.45); // 提高上限
             
             if (!tooClose && Math.random() < finalChance) {
-                tile.isCity = true;
-                tile.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
-                cities.push(tile);
+                // 确保不要覆盖已经是战略设施或基地的格
+                if (!tile.isCity && !tile.isBase) {
+                    tile.isCity = true;
+                    tile.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+                    
+                    // 城市分类权重
+                    const typeRand = Math.random();
+                    if (typeRand < 0.4) {
+                        tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+                    } else if (typeRand < 0.7) {
+                        tile.cityType = CONFIG.CITY_TYPES.INDUSTRIAL;
+                    } else {
+                        tile.cityType = CONFIG.CITY_TYPES.AIRPORT;
+                    }
+                    
+                    cities.push(tile);
+                }
             }
         }
     }
@@ -609,6 +1344,12 @@ class GameMap {
             
             // 【后手补偿】为蓝色方(玩家2)生成补偿城市
             this.generateSecondPlayerCompensation(base2, cities);
+
+            // 平衡双方半场城市数量（消除前期占领数量差异）
+            this.balanceCityCount(base1, base2);
+
+            // 保证每方都有基础生产类型（工业城/机场/普通城）
+            this.ensureTypeDiversity(base1, base2);
         }
     }
     
@@ -626,10 +1367,12 @@ class GameMap {
     
     // 在后手方基地附近生成补偿城市
     generateCompensationCities(base, existingCities) {
-        const minDistance = 3; // 城市最小间距
-        const compensationRange = { min: 3, max: 5 }; // 补偿城市距离基地3-5格
+        const minDistance = 2;
+        const compCfg = (CONFIG.COMPENSATION) || {};
+        const targetCount = (compCfg.EXTRA_CITIES !== undefined) ? compCfg.EXTRA_CITIES : (1 + (Math.random() < 0.5 ? 2 : 1));
+        const compensationRange = { min: compCfg.RANGE_MIN || 2, max: compCfg.RANGE_MAX || 4 };
+        if (targetCount <= 0) return 0;
         let generatedCount = 0;
-        const targetCount = 1 + (Math.random() < 0.5 ? 1 : 0); // 生成1-2个
         
         // 找到基地附近3-5格的平原地块
         const candidates = this.tiles.filter(tile => {
@@ -671,10 +1414,20 @@ class GameMap {
             
             if (!tooClose) {
                 tile.isCity = true;
+                // 【修复】补偿城市多样化类型（避免全是普通城镇）
+                const typeRand = Math.random();
+                if (typeRand < 0.40) {
+                    tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+                } else if (typeRand < 0.75) {
+                    tile.cityType = CONFIG.CITY_TYPES.INDUSTRIAL;
+                } else {
+                    tile.cityType = CONFIG.CITY_TYPES.AIRPORT;
+                }
                 tile.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
                 existingCities.push(tile);
                 generatedCount++;
-                console.log(`【后手补偿】在(${tile.q},${tile.r})生成补偿城市，距基地${Utils.hexDistance(tile.q, tile.r, base.q, base.r)}格`);
+                const typeName = tile.cityType === 'industrial' ? '工业城市' : (tile.cityType === 'airport' ? '机场' : '普通城镇');
+                console.log(`【后手补偿】在(${tile.q},${tile.r})生成${typeName}，距基地${Utils.hexDistance(tile.q, tile.r, base.q, base.r)}格`);
             }
         }
         
@@ -711,7 +1464,190 @@ class GameMap {
         
         console.log(`【后手补偿】优化了${optimizedCount}个地形为平原`);
     }
-    
+
+    // 平衡双方半场城市数量 —— 弱势方补充城市至差距 ≤1
+    balanceCityCount(base0, base1) {
+        const half0 = [];
+        const half1 = [];
+        for (const tile of this.tiles) {
+            if (tile.terrain === CONFIG.TERRAIN.WATER || tile.isBase) continue;
+            const d0 = Utils.hexDistance(tile.q, tile.r, base0.q, base0.r);
+            const d1 = Utils.hexDistance(tile.q, tile.r, base1.q, base1.r);
+            if (d0 < d1) half0.push(tile);
+            else if (d1 < d0) half1.push(tile);
+        }
+
+        const cities0 = half0.filter(t => t.isCity).length;
+        const cities1 = half1.filter(t => t.isCity).length;
+        const countDiff = Math.abs(cities0 - cities1);
+
+        if (countDiff <= 1) {
+            console.log(`[城市数量] 红方 ${cities0} vs 蓝方 ${cities1}，差距 ≤1，无需调整`);
+            return;
+        }
+
+        const disHalf = cities0 < cities1 ? half0 : half1;
+        const disName = cities0 < cities1 ? '红方' : '蓝方';
+        console.log(`[城市数量] ${disName}少 ${countDiff} 城，开始补充...`);
+
+        const existing = this.tiles.filter(t => t.isCity || t.isBase);
+        let added = 0;
+
+        const candidates = disHalf.filter(t => {
+            if (t.isCity || t.isBase) return false;
+            if (t.terrain !== CONFIG.TERRAIN.LAND && t.terrain !== CONFIG.TERRAIN.FOREST) return false;
+            for (const city of existing) {
+                if (Utils.hexDistance(t.q, t.r, city.q, city.r) < 2) return false;
+            }
+            return true;
+        });
+
+        candidates.sort((a, b) => this.calculateStrategicScore(b) - this.calculateStrategicScore(a));
+
+        for (const tile of candidates) {
+            if (added >= countDiff - 1) break; // 差 N 个只需补 N-1 个（留 1 个容差）
+
+            tile.isCity = true;
+            // 类型分布保持与随机生成一致：40%普通 35%工业 25%机场
+            const r = Math.random();
+            if (r < 0.40) tile.cityType = CONFIG.CITY_TYPES.NORMAL;
+            else if (r < 0.75) tile.cityType = CONFIG.CITY_TYPES.INDUSTRIAL;
+            else tile.cityType = CONFIG.CITY_TYPES.AIRPORT;
+            tile.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+            existing.push(tile);
+            added++;
+            console.log(`[城市数量] ${disName}(${tile.q},${tile.r}) 新建${CONFIG.CITY_CONFIG[tile.cityType].name}`);
+        }
+
+        const final0 = half0.filter(t => t.isCity).length;
+        const final1 = half1.filter(t => t.isCity).length;
+        console.log(`[城市数量] 完成：红方 ${final0} vs 蓝方 ${final1}`);
+    }
+
+    // 保证每方都有基础生产类型（至少 MIN 个工业/机场/普通）
+    ensureTypeDiversity(base0, base1) {
+        const minInd = (CONFIG.BALANCE && CONFIG.BALANCE.MIN_INDUSTRIAL) || 1;
+        const minAir = (CONFIG.BALANCE && CONFIG.BALANCE.MIN_AIRPORT) || 1;
+        const minNor = (CONFIG.BALANCE && CONFIG.BALANCE.MIN_NORMAL) || 2;
+
+        const half0 = [], half1 = [];
+        for (const tile of this.tiles) {
+            if (tile.terrain === CONFIG.TERRAIN.WATER || tile.isBase) continue;
+            const d0 = Utils.hexDistance(tile.q, tile.r, base0.q, base0.r);
+            const d1 = Utils.hexDistance(tile.q, tile.r, base1.q, base1.r);
+            if (d0 < d1) half0.push(tile);
+            else if (d1 < d0) half1.push(tile);
+        }
+
+        const ensureHalf = (half, name) => {
+            const cities = half.filter(t => t.isCity);
+            let ind = cities.filter(t => t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+            let air = cities.filter(t => t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+            let nor = cities.filter(t => t.cityType === CONFIG.CITY_TYPES.NORMAL);
+
+            // 补工业
+            while (ind.length < minInd) {
+                // 优先转换不重要的类型
+                const toConvert = nor.find(t => t.cityType === CONFIG.CITY_TYPES.NORMAL) ||
+                                  air.find(t => t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                if (toConvert) {
+                    toConvert.cityType = CONFIG.CITY_TYPES.INDUSTRIAL;
+                    console.log(`[类型保障] ${name}(${toConvert.q},${toConvert.r}) → industrial`);
+                } else {
+                    // 没有可转换的，新建
+                    const existing = this.tiles.filter(t => t.isCity || t.isBase);
+                    const candidates = half.filter(t => {
+                        if (t.isCity || t.isBase) return false;
+                        if (t.terrain !== CONFIG.TERRAIN.LAND && t.terrain !== CONFIG.TERRAIN.FOREST) return false;
+                        for (const ct of existing) {
+                            if (Utils.hexDistance(t.q, t.r, ct.q, ct.r) < 2) return false;
+                        }
+                        return true;
+                    });
+                    candidates.sort((a, b) => this.calculateStrategicScore(b) - this.calculateStrategicScore(a));
+                    if (candidates.length > 0) {
+                        const t = candidates[0];
+                        t.isCity = true;
+                        t.cityType = CONFIG.CITY_TYPES.INDUSTRIAL;
+                        t.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+                        existing.push(t);
+                        console.log(`[类型保障] ${name}(${t.q},${t.r}) 新建industrial`);
+                    } else break;
+                }
+                ind = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+                air = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                nor = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.NORMAL);
+            }
+
+            // 补机场
+            while (air.length < minAir) {
+                const toConvert = nor.find(t => t.cityType === CONFIG.CITY_TYPES.NORMAL) ||
+                                  ind.find(t => t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+                if (toConvert) {
+                    toConvert.cityType = CONFIG.CITY_TYPES.AIRPORT;
+                    console.log(`[类型保障] ${name}(${toConvert.q},${toConvert.r}) → airport`);
+                } else {
+                    const existing = this.tiles.filter(t => t.isCity || t.isBase);
+                    const candidates = half.filter(t => {
+                        if (t.isCity || t.isBase) return false;
+                        if (t.terrain !== CONFIG.TERRAIN.LAND && t.terrain !== CONFIG.TERRAIN.FOREST) return false;
+                        for (const ct of existing) {
+                            if (Utils.hexDistance(t.q, t.r, ct.q, ct.r) < 2) return false;
+                        }
+                        return true;
+                    });
+                    candidates.sort((a, b) => this.calculateStrategicScore(b) - this.calculateStrategicScore(a));
+                    if (candidates.length > 0) {
+                        const t = candidates[0];
+                        t.isCity = true;
+                        t.cityType = CONFIG.CITY_TYPES.AIRPORT;
+                        t.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+                        existing.push(t);
+                        console.log(`[类型保障] ${name}(${t.q},${t.r}) 新建airport`);
+                    } else break;
+                }
+                ind = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+                air = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                nor = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.NORMAL);
+            }
+
+            // 补普通
+            while (nor.length < minNor) {
+                const toConvert = ind.find(t => t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL) ||
+                                  air.find(t => t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                if (toConvert) {
+                    toConvert.cityType = CONFIG.CITY_TYPES.NORMAL;
+                    console.log(`[类型保障] ${name}(${toConvert.q},${toConvert.r}) → normal`);
+                } else {
+                    const existing = this.tiles.filter(t => t.isCity || t.isBase);
+                    const candidates = half.filter(t => {
+                        if (t.isCity || t.isBase) return false;
+                        if (t.terrain !== CONFIG.TERRAIN.LAND && t.terrain !== CONFIG.TERRAIN.FOREST) return false;
+                        for (const ct of existing) {
+                            if (Utils.hexDistance(t.q, t.r, ct.q, ct.r) < 2) return false;
+                        }
+                        return true;
+                    });
+                    candidates.sort((a, b) => this.calculateStrategicScore(b) - this.calculateStrategicScore(a));
+                    if (candidates.length > 0) {
+                        const t = candidates[0];
+                        t.isCity = true;
+                        t.cityType = CONFIG.CITY_TYPES.NORMAL;
+                        t.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+                        existing.push(t);
+                        console.log(`[类型保障] ${name}(${t.q},${t.r}) 新建normal`);
+                    } else break;
+                }
+                ind = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.INDUSTRIAL);
+                air = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.AIRPORT);
+                nor = half.filter(t => t.isCity && t.cityType === CONFIG.CITY_TYPES.NORMAL);
+            }
+        };
+
+        ensureHalf(half0, '红方');
+        ensureHalf(half1, '蓝方');
+    }
+
     // 创建基地周围安全区（2格范围内）
     createBaseSafeZone(base) {
         const radius = 2;
@@ -750,6 +1686,18 @@ class GameMap {
             .map(n => this.getTile(n.q, n.r))
             .filter(t => t !== undefined);
     }
+
+    // 获取指定 hex 距离范围内的所有地块
+    getTilesInRange(q, r, range) {
+        const results = [];
+        for (let dq = -range; dq <= range; dq++) {
+            for (let dr = Math.max(-range, -dq - range); dr <= Math.min(range, -dq + range); dr++) {
+                const tile = this.getTile(q + dq, r + dr);
+                if (tile) results.push(tile);
+            }
+        }
+        return results;
+    }
     
     // 战略路径检测：检测两个位置间的独立路径数量
     countIndependentPaths(start, end, maxPaths = 3) {
@@ -766,7 +1714,16 @@ class GameMap {
     }
     
     // BFS寻找路径（避开已使用的路径）
-    findPathBFS(start, end, usedPaths) {
+    // BFS 寻路（可选传入 unit 以启用地形代价加权，返回 { path, cost } 对象）
+    findPathBFS(start, end, usedPaths, unit = null) {
+        // 加权模式：使用 Dijkstra 算法，边权重 = 地形移动代价
+        if (unit) {
+            const result = this._findPathWeighted(start, end, usedPaths, unit);
+            if (!result) return null;
+            // 返回兼容对象：path 为数组，cost 为累计移动代价
+            return { path: result.path, cost: result.cost };
+        }
+        
         const queue = [{ tile: start, path: [start] }];
         const visited = new Set();
         visited.add(`${start.q},${start.r}`);
@@ -774,7 +1731,6 @@ class GameMap {
         // 标记已使用路径的核心格子（避免重复使用）
         const blockedTiles = new Set();
         for (const usedPath of usedPaths) {
-            // 阻挡路径中间的格子（不包括起点和终点）
             for (let i = 1; i < usedPath.length - 1; i++) {
                 const tile = usedPath[i];
                 blockedTiles.add(`${tile.q},${tile.r}`);
@@ -792,8 +1748,11 @@ class GameMap {
             for (const neighbor of neighbors) {
                 const key = `${neighbor.q},${neighbor.r}`;
                 
-                // 跳过已访问、阻挡、水域格子
-                if (visited.has(key) || blockedTiles.has(key) || neighbor.terrain === CONFIG.TERRAIN.WATER) {
+                // 跳过已访问、阻挡、不可通行格子
+                if (visited.has(key) || blockedTiles.has(key)) {
+                    continue;
+                }
+                if (!this.isPassable(neighbor, unit)) {
                     continue;
                 }
                 
@@ -802,7 +1761,53 @@ class GameMap {
             }
         }
         
-        return null; // 未找到路径
+        return null;
+    }
+    
+    // 带地形代价的 Dijkstra 寻路
+    _findPathWeighted(start, end, usedPaths, unit) {
+        const queue = [{ tile: start, path: [start], cost: 0 }];
+        const visited = new Map();
+        visited.set(`${start.q},${start.r}`, 0);
+        
+        const blockedTiles = new Set();
+        for (const usedPath of usedPaths) {
+            for (let i = 1; i < usedPath.length - 1; i++) {
+                const tile = usedPath[i];
+                blockedTiles.add(`${tile.q},${tile.r}`);
+            }
+        }
+        
+        while (queue.length > 0) {
+            let minIdx = 0;
+            for (let i = 1; i < queue.length; i++) {
+                if (queue[i].cost < queue[minIdx].cost) minIdx = i;
+            }
+            const { tile, path, cost } = queue.splice(minIdx, 1)[0];
+            
+            if (tile.q === end.q && tile.r === end.r) {
+                return { path, cost };
+            }
+            
+            const neighbors = this.getNeighborTiles(tile.q, tile.r);
+            for (const neighbor of neighbors) {
+                const key = `${neighbor.q},${neighbor.r}`;
+                
+                if (blockedTiles.has(key)) continue;
+                if (!this.isPassable(neighbor, unit)) continue;
+                
+                const moveCost = this.getTerrainMovementCost(neighbor, unit);
+                const newCost = cost + moveCost;
+                
+                const prevCost = visited.get(key);
+                if (prevCost !== undefined && prevCost <= newCost) continue;
+                
+                visited.set(key, newCost);
+                queue.push({ tile: neighbor, path: [...path, neighbor], cost: newCost });
+            }
+        }
+        
+        return null;
     }
     
     // 验证战略路径（确保基地间有至少2条独立路径）
@@ -859,23 +1864,57 @@ class GameMap {
             return false;
         }
         
+        // 水域海军堆叠规则：一格最多1个海军单位
+        if (tile.terrain === CONFIG.TERRAIN.WATER && unit && tile.units && tile.units.length > 0) {
+            const isNaval = ['DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(unit.type);
+            if (isNaval) {
+                const hasNaval = tile.units.some(u =>
+                    ['DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(u.type)
+                );
+                if (hasNaval) return false;
+            }
+            // 检查同一玩家
+            if (tile.units[0].owner !== unit.owner) return false;
+        }
+        
         // 检查格子是否有其他玩家的单位
-        if (tile.units && tile.units.length > 0 && unit) {
-            // 如果格子有单位，检查是否为同一玩家
+        if (tile.units && tile.units.length > 0 && unit && tile.terrain !== CONFIG.TERRAIN.WATER) {
             if (tile.units[0].owner !== unit.owner) {
-                return false; // 不同玩家，不能进入
+                return false;
             }
         }
         
-        // 如果没有传入单位，使用旧的逻辑（水域不可通行）
+        // 敌方基地：非步兵/非特种兵最多1个进入（步兵和特种兵可无限进入占领）
+        if (unit && tile.isBase && tile.hasOwnProperty('baseOwner') && tile.baseOwner !== unit.owner) {
+            if (unit.type !== 'INFANTRY' && unit.type !== 'COMMANDO') {
+                if (tile.units) {
+                    const nonCapturerCount = tile.units.filter(
+                        u => u.owner === unit.owner && u.type !== 'INFANTRY' && u.type !== 'COMMANDO'
+                    ).length;
+                    if (nonCapturerCount >= 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        
         if (!unit) {
             return tile.terrain !== CONFIG.TERRAIN.WATER;
         }
         
-        // 检查单位的可通行地形列表
+        // 海军天赋Lv1：解锁运输船能力，可进入水域
+        if (unit._canEnterWater && tile.terrain === CONFIG.TERRAIN.WATER) {
+            return true;
+        }
+        
         const unitType = CONFIG.UNIT_TYPES[unit.type];
         if (!unitType || !unitType.passableTerrain) {
             return tile.terrain !== CONFIG.TERRAIN.WATER;
+        }
+        
+        // 装甲 Lv3：无视地形（但水域仍不可通行）
+        if (unit._talentIgnoreTerrain && tile.terrain !== CONFIG.TERRAIN.WATER) {
+            return true;
         }
         
         return unitType.passableTerrain.includes(tile.terrain);
@@ -888,13 +1927,28 @@ class GameMap {
         const unitType = unit.type;
         const terrain = tile.terrain;
         
+        // 水域：海军单位正常移动，飞行单位正常通过，陆军需运输能力
+        if (terrain === CONFIG.TERRAIN.WATER) {
+            if (unitType === 'FIGHTER' || unitType === 'BOMBER') {
+                return 1;
+            }
+            if (['DESTROYER', 'CRUISER', 'BATTLESHIP', 'CARRIER'].includes(unitType)) {
+                return 1;
+            }
+            // 陆军运输能力：可进入水域（实际消耗在handleMove中处理）
+            if (unit._canEnterWater) {
+                return 1;
+            }
+            return Infinity;
+        }
+        
         // 基础移动代价
         let cost = 1;
         
         // P0优化: 山地地形移动代价差异化
         if (terrain === CONFIG.TERRAIN.MOUNTAIN) {
-            if (unitType === 'TANK' || unitType === 'HEAVY_TANK' || unitType === 'ARTILLERY') {
-                cost = 2; // 坦克、重型坦克和火炮在山地消耗2移动点
+            if (unitType === 'TANK' || unitType === 'HEAVY_TANK' || unitType === 'ARTILLERY' || unitType === 'SUPPLY_TRUCK') {
+                cost = 2; // 坦克、重型坦克、火炮和补给车在山地消耗2移动点
             } else if (unitType === 'INFANTRY') {
                 cost = 1; // P0优化: 步兵在山地保持1点消耗，赋予山地机动优势
             }
@@ -904,292 +1958,312 @@ class GameMap {
         if (terrain === CONFIG.TERRAIN.FOREST) {
             if (unitType === 'INFANTRY') {
                 cost = 1; // 步兵在森林正常移动
-            } else if (unitType === 'TANK' || unitType === 'HEAVY_TANK') {
-                cost = 2; // 坦克和重型坦克在森林移动受阻
+            } else if (unitType === 'TANK' || unitType === 'HEAVY_TANK' || unitType === 'SUPPLY_TRUCK') {
+                cost = 2; // 坦克、重型坦克和补给车在森林移动受阻
             }
         }
         
-        // 平原和城市默认为1
         return cost;
     }
     
     // 绘制地图
-    draw(ctx, offsetX, offsetY, selectedTile, attackRangeTiles = [], movableTiles = [], threatRangeTiles = [], game = null) {
-        // 先绘制军事网格线（战术地图感）
-        this.drawMilitaryGrid(ctx, offsetX, offsetY);
+    draw(ctx, cameraX, cameraY, cameraScale, selectedTile, attackRangeTiles = [], movableTiles = [], threatRangeTiles = [], game = null) {
+        this._renderScale = cameraScale;
+        this._renderRadius = CONFIG.HEX_RADIUS * cameraScale;
+        Unit.renderScale = cameraScale;
         
-        this.tiles.forEach(tile => {
+        // 先绘制军事网格线（战术地图感）
+        this.drawMilitaryGrid(ctx, cameraX, cameraY);
+        
+        // Z 序：按 Y 升序（北先画→南后画，南在前遮挡北）
+        const sortedTiles = [...this.tiles].map(tile => {
             const pos = Utils.axialToPixel(tile.q, tile.r, CONFIG.HEX_RADIUS);
-            const x = pos.x + offsetX;
-            const y = pos.y + offsetY;
-            
-            // 检查是否在攻击范围内
+            return { tile, x: pos.x * cameraScale + cameraX, y: pos.y * cameraScale + cameraY };
+        }).sort((a, b) => a.y - b.y);
+
+        // ====== 第一遍：地形底（缓存，仅填充+纹理，不含领土色/边框） ======
+        if (this._terrainCache && this._cacheCameraX === cameraX && this._cacheCameraY === cameraY && this._cacheScale === cameraScale) {
+            ctx.drawImage(this._terrainCache, 0, 0, CONFIG.CANVAS_WIDTH, CONFIG.CANVAS_HEIGHT);
+        } else {
+            for (const { tile, x, y } of sortedTiles) {
+                this.drawHexagon(ctx, x, y, tile, false, true);
+            }
+        }
+
+        // ====== 第二遍：领土色 + 边框（Z序：clip缓存底图覆盖下层边框）+ 城市动态 ======
+        for (const { tile, x, y } of sortedTiles) {
+            this.drawHexagonOverlay(ctx, x, y, tile, tile === selectedTile);
+        }
+
+        // ====== 第二遍：道路、城市、高亮、单位等前景元素 ======
+        // 先画道路（在所有 overlay 之下，但在地形之上）
+        this.drawCityRoads(ctx, cameraX, cameraY, cameraScale);
+
+        for (const { tile, x, y } of sortedTiles) {
             const isInAttackRange = attackRangeTiles.some(t => t.q === tile.q && t.r === tile.r);
-            // 检查是否在移动范围内
             const isMovable = movableTiles.some(t => t.q === tile.q && t.r === tile.r);
-            // 检查是否在威胁范围内（红色云图）
             const isInThreatRange = threatRangeTiles.some(t => t.q === tile.q && t.r === tile.r);
             
-            // 绘制六边形
-            this.drawHexagon(ctx, x, y, tile, tile === selectedTile);
-            
-            // 如果在移动范围内，绘制蓝色发光边框（不填充！）
+            // 如果在移动范围内，绘制战术虚线边框（无发光）
             if (isMovable) {
                 ctx.save();
-                // 外发光
-                ctx.shadowBlur = 12;
-                ctx.shadowColor = CONFIG.COLORS.MOVE_HIGHLIGHT;
-                ctx.strokeStyle = CONFIG.COLORS.MOVE_HIGHLIGHT;
-                ctx.lineWidth = 2.5;
-                ctx.globalAlpha = 0.85;
-                this.drawHexagonOutline(ctx, x, y);
-                // 内边框
-                ctx.shadowBlur = 0;
-                ctx.strokeStyle = 'rgba(59, 130, 246, 0.4)';
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
                 ctx.lineWidth = 1.5;
-                this.drawHexagonOutline(ctx, x, y, -3);
+                ctx.setLineDash([5, 3]);
+                ctx.globalAlpha = 0.7;
+                this.drawHexagonOutline(ctx, x, y);
                 ctx.restore();
             }
             
-            // 如果在攻击范围内，绘制红色脉冲边框（不填充！）
+            // 如果在攻击范围内，绘制四角准星标记（无发光）
             if (isInAttackRange) {
                 ctx.save();
-                // 脉冲效果（使用时间变化）
-                const pulse = Math.sin(Date.now() / 400) * 0.3 + 0.7;
-                ctx.shadowBlur = 16;
-                ctx.shadowColor = CONFIG.COLORS.ATTACK_HIGHLIGHT;
-                ctx.strokeStyle = CONFIG.COLORS.ATTACK_HIGHLIGHT;
-                ctx.lineWidth = 3;
-                ctx.globalAlpha = pulse;
-                this.drawHexagonOutline(ctx, x, y);
-                // 内边框
-                ctx.shadowBlur = 0;
-                ctx.strokeStyle = 'rgba(239, 68, 68, 0.5)';
-                ctx.lineWidth = 1.5;
-                ctx.globalAlpha = 0.8;
-                this.drawHexagonOutline(ctx, x, y, -3);
+                ctx.strokeStyle = '#c0392b';
+                ctx.lineWidth = 2;
+                const offset = (this._renderRadius || CONFIG.HEX_RADIUS) * 0.85;
+                ctx.beginPath();
+                // 左上
+                ctx.moveTo(x - offset + 6, y - offset); ctx.lineTo(x - offset, y - offset); ctx.lineTo(x - offset, y - offset + 6);
+                // 右上
+                ctx.moveTo(x + offset - 6, y - offset); ctx.lineTo(x + offset, y - offset); ctx.lineTo(x + offset, y - offset + 6);
+                // 左下
+                ctx.moveTo(x - offset + 6, y + offset); ctx.lineTo(x - offset, y + offset); ctx.lineTo(x - offset, y + offset - 6);
+                // 右下
+                ctx.moveTo(x + offset - 6, y + offset); ctx.lineTo(x + offset, y + offset); ctx.lineTo(x + offset, y + offset - 6);
+                ctx.stroke();
                 ctx.restore();
             }
             
-            // 如果在威胁范围内，绘制红色半透明云图
+            // 如果在威胁范围内，仅虚线警告边框（无填充色块）
             if (isInThreatRange) {
                 ctx.save();
-                
-                // 计算重叠程度（多个敌方单位的威胁重叠）
-                let overlapCount = 0;
-                threatRangeTiles.forEach(t => {
-                    if (t.q === tile.q && t.r === tile.r) overlapCount++;
-                });
-                
-                // 重叠越多，颜色越深
-                const baseAlpha = 0.15;
-                const overlayAlpha = Math.min(0.4, baseAlpha + overlapCount * 0.05);
-                
-                // 绘制半透明红色填充
-                ctx.fillStyle = `rgba(239, 68, 68, ${overlayAlpha})`;
-                ctx.beginPath();
-                for (let i = 0; i < 6; i++) {
-                    const angle = Math.PI / 3 * i;
-                    const hx = x + CONFIG.HEX_RADIUS * Math.cos(angle);
-                    const hy = y + CONFIG.HEX_RADIUS * Math.sin(angle);
-                    if (i === 0) ctx.moveTo(hx, hy);
-                    else ctx.lineTo(hx, hy);
-                }
-                ctx.closePath();
-                ctx.fill();
-                
-                // 添加红色警告边框
-                ctx.strokeStyle = 'rgba(239, 68, 68, 0.6)';
+                ctx.strokeStyle = 'rgba(200, 60, 40, 0.5)';
                 ctx.lineWidth = 1.5;
-                ctx.setLineDash([3, 3]);
-                ctx.stroke();
+                ctx.setLineDash([3, 4]);
+                this.drawHexagonOutline(ctx, x, y);
                 ctx.setLineDash([]);
-                
+                ctx.restore();
+            }
+
+            // 如果在将领光环范围内，金色虚线边框
+            if (game && game.auraRangeTiles && game.auraRangeTiles.some(t => t.q === tile.q && t.r === tile.r)) {
+                ctx.save();
+                ctx.strokeStyle = 'rgba(212, 168, 68, 0.6)';
+                ctx.lineWidth = 1.8;
+                ctx.setLineDash([5, 5]);
+                this.drawHexagonOutline(ctx, x, y);
+                ctx.setLineDash([]);
                 ctx.restore();
             }
             
-            // 绘制城市（徽章样式 - 优化为六边形徽章）
+            // 绘制城市设施图标（圆形徽章 + 归属色边框 + 设施本色）
             if (tile.isCity) {
-                const citySize = tile.isBase ? 14 : 11;
-                const hexRadius = citySize; // 在if作用域顶部定义，供后续代码使用
+                const cfg = this.getCityIconConfig(tile.cityType || 'normal', tile.isBase);
+                const s = this._renderScale || 1;
+                const scaledBadgeR = cfg.badgeR * s;
+                const scaledIconSize = cfg.iconSize * s;
+                const iconY = y - (this._renderRadius || CONFIG.HEX_RADIUS) * 0.57;
+                const iconX = x;
                 const ownerColors = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3];
-                
+                const hasOwner = tile.owner !== null;
+                const borderColor = hasOwner ? ownerColors[tile.owner] : '#8a8a7a';
+
+                // ── 1. 圆形徽章底（设施本色 + 归属色边框） ──
                 ctx.save();
-                
-                // 阴影效果
-                ctx.shadowBlur = 8;
-                ctx.shadowColor = 'rgba(0, 0, 0, 0.4)';
-                ctx.shadowOffsetY = 2;
-                
-                // 绘制六边形徽章
+                ctx.shadowBlur = 3;
+                ctx.shadowColor = 'rgba(0,0,0,0.35)';
+                ctx.shadowOffsetY = 1;
+                // 设施本色填充（100% 不透明，保留微透质感）
+                ctx.fillStyle = this._hexToRgba(cfg.color, 1.00);
                 ctx.beginPath();
-                for (let i = 0; i < 6; i++) {
-                    const angle = Math.PI / 3 * i - Math.PI / 6;
-                    const hx = x + hexRadius * Math.cos(angle);
-                    const hy = y + hexRadius * Math.sin(angle);
-                    if (i === 0) ctx.moveTo(hx, hy);
-                    else ctx.lineTo(hx, hy);
-                }
-                ctx.closePath();
-                
-                // 金属渐变填充
-                const gradient = ctx.createRadialGradient(x, y - 3, 0, x, y, hexRadius);
-                gradient.addColorStop(0, tile.isBase ? '#ffd700' : '#f5c842');
-                gradient.addColorStop(0.7, tile.isBase ? '#ffa500' : '#daa520');
-                gradient.addColorStop(1, tile.isBase ? '#ff8c00' : '#b8860b');
-                ctx.fillStyle = gradient;
+                ctx.arc(iconX, iconY, scaledBadgeR, 0, Math.PI * 2);
                 ctx.fill();
-                
-                // 边框：如果有所有者，使用玩家颜色；否则使用金属色
+                // 归属色边框（外黑 + 主色 + 内黑，三层描边）
                 ctx.shadowBlur = 0;
-                if (tile.owner !== null) {
-                    ctx.strokeStyle = ownerColors[tile.owner];
-                    ctx.lineWidth = tile.isBase ? 3.5 : 3; // 加粗突出归属
-                } else {
-                    ctx.strokeStyle = tile.isBase ? '#8b4513' : '#8b7355';
-                    ctx.lineWidth = tile.isBase ? 2.5 : 2;
-                }
+                ctx.shadowOffsetY = 0;
+                // 外层黑边（3.5px）
+                ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+                ctx.lineWidth = 3.5;
+                ctx.beginPath();
+                ctx.arc(iconX, iconY, scaledBadgeR, 0, Math.PI * 2);
                 ctx.stroke();
-                
-                // 内部图标
-                ctx.fillStyle = tile.isBase ? '#ffffff' : 'rgba(255, 255, 255, 0.9)';
-                ctx.font = `bold ${tile.isBase ? 12 : 10}px Arial`;
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.shadowBlur = 2;
-                ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-                ctx.fillText(tile.isBase ? '★' : '●', x, y);
-                
+                // 主色边（2.5px，居中）
+                ctx.strokeStyle = borderColor;
+                ctx.lineWidth = 2.5;
+                ctx.beginPath();
+                ctx.arc(iconX, iconY, scaledBadgeR, 0, Math.PI * 2);
+                ctx.stroke();
+                // 内层黑边（1.2px）
+                ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+                ctx.lineWidth = 1.2;
+                ctx.beginPath();
+                ctx.arc(iconX, iconY, scaledBadgeR - 1.5 * s, 0, Math.PI * 2);
+                ctx.stroke();
                 ctx.restore();
-                
-                // 如果城市有所有者，用颜色圆圈+旗帜清晰标识
-                if (tile.owner !== null) {
-                    const ownerColors = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3];
-                    const flagSize = 7; // 增大标识尺寸
-                    const flagX = x + hexRadius - 2;
-                    const flagY = y - hexRadius + 2;
-                    
-                    ctx.save();
-                    
-                    // 外圈白色描边提升对比度
-                    ctx.fillStyle = '#ffffff';
-                    ctx.shadowBlur = 4;
-                    ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
-                    ctx.beginPath();
-                    ctx.arc(flagX, flagY, flagSize + 1, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    // 玩家颜色圆圈
-                    ctx.fillStyle = ownerColors[tile.owner];
-                    ctx.shadowBlur = 2;
-                    ctx.beginPath();
-                    ctx.arc(flagX, flagY, flagSize, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    // 内部小旗帜图标
-                    ctx.shadowBlur = 0;
-                    ctx.fillStyle = '#ffffff';
-                    ctx.font = 'bold 8px Arial';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.fillText('⚑', flagX, flagY);
-                    
-                    ctx.restore();
+
+                // ── 2. 图标（略压边框，设施本色） ──
+                let cityIcon = null;
+                if (tile.isBase) {
+                    cityIcon = GameMap.cityIcons['base'];
+                } else if (tile.cityType && GameMap.cityIcons[tile.cityType]) {
+                    cityIcon = GameMap.cityIcons[tile.cityType];
+                } else {
+                    cityIcon = GameMap.cityIcons['normal'];
                 }
+
+                ctx.save();
+                ctx.shadowBlur = 3;
+                ctx.shadowColor = 'rgba(0,0,0,0.3)';
+                ctx.shadowOffsetY = 1;
+                if (cityIcon && cityIcon.complete && cityIcon.naturalWidth > 0) {
+                    const aspect = cityIcon.naturalWidth / cityIcon.naturalHeight;
+                    const iw = scaledIconSize * aspect;
+                    const ih = scaledIconSize;
+                    ctx.drawImage(cityIcon, iconX - iw/2, iconY - ih/2, iw, ih);
+                } else {
+                    this.drawMilitaryFacilityIcon(ctx, iconX, iconY, tile.cityType || 'normal', tile.isBase, scaledIconSize, tile.owner, cfg.color);
+                }
+                ctx.restore();
+
+                // ── 3. 所有者旗帜（徽章右上方） ──
+                this.drawOwnerFlag(ctx, iconX, iconY, scaledBadgeR, tile, ownerColors);
                 
-                // 显示占领进度条（在格子上方）
+                // ── 4. 占领进度条 ──
                 if (tile.maxCaptureProgress > 0 && tile.captureProgress > 0 && tile.captureProgress < tile.maxCaptureProgress) {
                     ctx.save();
-                    
-                    const progress = tile.captureProgress;
-                    const maxProgress = tile.maxCaptureProgress;
-                    const barWidth = 40;  // 从30放大到40
-                    const barHeight = 5;  // 从4放大到5
+                    const barWidth = 40;
+                    const barHeight = 4;
                     const barX = x - barWidth / 2;
-                    const barY = y - hexRadius - 12; // 移到格子上方
-                    
-                    // 背景
-                    ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+                    const barY = y - (this._renderRadius || CONFIG.HEX_RADIUS) - 10;
+                    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
                     ctx.fillRect(barX, barY, barWidth, barHeight);
-                    
-                    // 进度
                     ctx.fillStyle = '#4caf50';
-                    const progressWidth = (progress / maxProgress) * barWidth;
-                    ctx.fillRect(barX, barY, progressWidth, barHeight);
-                    
-                    // 边框
-                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-                    ctx.lineWidth = 1;
+                    ctx.fillRect(barX, barY, (tile.captureProgress / tile.maxCaptureProgress) * barWidth, barHeight);
+                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+                    ctx.lineWidth = 0.8;
                     ctx.strokeRect(barX, barY, barWidth, barHeight);
-                    
                     ctx.restore();
                 }
             }
             
-            // 绘制单位（最多3个，横向排列）
+            // 绘制单位（堆叠渲染：顶层兵模 + 下层底座）
             if (tile.units && tile.units.length > 0) {
                 const unitCount = tile.units.length;
-                const spacing = 20; // 单位之间的间距
-                const startX = x - (spacing * (unitCount - 1)) / 2;
                 
-                tile.units.forEach((unit, index) => {
-                    const unitX = startX + index * spacing;
-                    const isFirst = index === 0;
-                    
-                    // 绘制单位
-                    unit.draw(ctx, unitX, y, isFirst);
-                    
-                    // 如果是敌方单位且在攻击范围内，显示威胁提示
-                    if (game && isInAttackRange && isFirst) {
+                if (unitCount === 1) {
+                    // 单单位：正常绘制（Y 偏移 +4 使棋子更靠下，不要漂浮在格子中上部）
+                    tile.units[0].draw(ctx, x, y + 4, true);
+                    if (game && isInAttackRange) {
                         const selectedUnit = selectedTile?.units?.[game.selectedUnitIndex];
-                        if (selectedUnit && unit.owner !== selectedUnit.owner) {
-                            this.drawThreatIndicator(ctx, unitX, y, selectedUnit, unit, game);
+                        if (selectedUnit && tile.units[0].owner !== selectedUnit.owner) {
+                            this.drawThreatIndicator(ctx, x, y + 4, selectedUnit, tile.units[0], game);
                         }
                     }
-                });
+                } else {
+                    // 多单位堆叠：如果选中了当前格子中的下层单位，将其显示在最顶层
+                    const isSelectedTile = game && selectedTile && selectedTile.q === tile.q && selectedTile.r === tile.r;
+                    const selectedIdx = isSelectedTile ? game.selectedUnitIndex : 0;
+                    const topIdx = selectedIdx; // 选中的单位放在最顶层显示
+                    // 下层只画底座（跳过顶层单位）
+                    for (let i = unitCount - 1; i >= 0; i--) {
+                        const layer = unitCount - 1 - i;
+                        if (i === topIdx) continue; // 顶层单位稍后完整绘制
+                        tile.units[i].drawPedestalOnly(ctx, x, y + 4, layer);
+                    }
+                    // 顶层的选中单位完整绘制
+                    tile.units[topIdx].draw(ctx, x, y + 4, true);
+                    // 威胁提示（仅对显示的顶层）
+                    if (game && isInAttackRange) {
+                        const selectedUnit = selectedTile?.units?.[game.selectedUnitIndex];
+                        if (selectedUnit && tile.units[topIdx].owner !== selectedUnit.owner) {
+                            this.drawThreatIndicator(ctx, x, y + 4, selectedUnit, tile.units[topIdx], game);
+                        }
+                    }
+                }
                 
-                // 【方案A-1修正】堆叠计数角标（在格子左上角，只绘制一次）
+                // 堆叠计数角标 — 六边形金属军标徽章（素材）
                 if (unitCount > 1) {
-                    const badgeRadius = 8;
-                    const badgeX = x - CONFIG.HEX_RADIUS * 0.7;
-                    const badgeY = y - CONFIG.HEX_RADIUS * 0.7;
-                    
+                    const r = (this._renderRadius || CONFIG.HEX_RADIUS);
+                    const sc = this._renderScale || 1;
+                    const badgeX = x - r * 0.72;
+                    const badgeY = y - r * 0.68;
+                    const badgeSprite = Unit.badgeImages && Unit.badgeImages[unitCount];
+
                     ctx.save();
-                    // 背景圆形
-                    ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-                    ctx.beginPath();
-                    ctx.arc(badgeX, badgeY, badgeRadius, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    // 边框
-                    ctx.strokeStyle = '#fbbf24';
-                    ctx.lineWidth = 1.5;
-                    ctx.stroke();
-                    
-                    // 数字
-                    ctx.fillStyle = '#ffffff';
-                    ctx.font = 'bold 11px Arial';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.fillText(`×${unitCount}`, badgeX, badgeY);
+                    if (badgeSprite && badgeSprite.complete && badgeSprite.naturalWidth > 0) {
+                        // 使用素材图片
+                        const displaySize = 36 * sc;
+                        ctx.imageSmoothingEnabled = true;
+                        ctx.imageSmoothingQuality = 'high';
+                        ctx.filter = 'brightness(1.05)';
+                        ctx.drawImage(badgeSprite, badgeX - displaySize / 2, badgeY - displaySize / 2, displaySize, displaySize);
+                        ctx.filter = 'none';
+                    } else {
+                        // 回退：Canvas绘制的六边形徽章
+                        const badgeSize = 9.5 * sc;
+                        const roman = { 2: 'II', 3: 'III', 4: 'IV' }[unitCount] || unitCount;
+
+                        ctx.fillStyle = '#2a2a2a';
+                        ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+                        ctx.lineWidth = 1.2;
+                        ctx.beginPath();
+                        for (let i = 0; i < 6; i++) {
+                            const a = Math.PI / 3 * i - Math.PI / 6;
+                            const hx = badgeX + badgeSize * Math.cos(a);
+                            const hy = badgeY + badgeSize * Math.sin(a);
+                            i === 0 ? ctx.moveTo(hx, hy) : ctx.lineTo(hx, hy);
+                        }
+                        ctx.closePath();
+                        ctx.fill(); ctx.stroke();
+
+                        const innerGrad = ctx.createLinearGradient(badgeX, badgeY - badgeSize * 0.7, badgeX, badgeY + badgeSize * 0.7);
+                        innerGrad.addColorStop(0, '#4a4a4a');
+                        innerGrad.addColorStop(0.45, '#3a3a3a');
+                        innerGrad.addColorStop(0.55, '#3d3d3d');
+                        innerGrad.addColorStop(1, '#505050');
+                        ctx.fillStyle = innerGrad;
+                        ctx.beginPath();
+                        for (let i = 0; i < 6; i++) {
+                            const a = Math.PI / 3 * i - Math.PI / 6;
+                            const hx = badgeX + (badgeSize - 1.5 * sc) * Math.cos(a);
+                            const hy = badgeY + (badgeSize - 1.5 * sc) * Math.sin(a);
+                            i === 0 ? ctx.moveTo(hx, hy) : ctx.lineTo(hx, hy);
+                        }
+                        ctx.closePath();
+                        ctx.fill();
+
+                        ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+                        ctx.lineWidth = 0.8;
+                        ctx.stroke();
+
+                        ctx.fillStyle = '#d4a84b';
+                        ctx.font = `bold ${Math.round(9 * sc)}px "Georgia", "Times New Roman", serif`;
+                        ctx.textAlign = 'center';
+                        ctx.textBaseline = 'middle';
+                        ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+                        ctx.shadowBlur = 0.5;
+                        ctx.shadowOffsetY = 0.5;
+                        ctx.fillText(roman, badgeX, badgeY + 0.5);
+                        ctx.shadowColor = 'transparent';
+                    }
                     ctx.restore();
                 }
             }
-        });
+        }
         
         // 第二遍：绘制攻击箭头（在所有单位之上）
         if (selectedTile && selectedTile.units && selectedTile.units.length > 0 && game) {
             const selectedUnit = selectedTile.units[game.selectedUnitIndex];
             if (selectedUnit) {
                 const fromPos = Utils.axialToPixel(selectedTile.q, selectedTile.r, CONFIG.HEX_RADIUS);
-                const fromX = fromPos.x + offsetX;
-                const fromY = fromPos.y + offsetY;
+                const fromX = fromPos.x * cameraScale + cameraX;
+                const fromY = fromPos.y * cameraScale + cameraY;
                 
                 attackRangeTiles.forEach(targetTile => {
                     if (targetTile.units && targetTile.units.length > 0) {
                         const toPos = Utils.axialToPixel(targetTile.q, targetTile.r, CONFIG.HEX_RADIUS);
-                        const toX = toPos.x + offsetX;
-                        const toY = toPos.y + offsetY;
+                        const toX = toPos.x * cameraScale + cameraX;
+                        const toY = toPos.y * cameraScale + cameraY;
                         
                         this.drawAttackArrow(ctx, fromX, fromY, toX, toY);
                     }
@@ -1199,318 +2273,473 @@ class GameMap {
     }
     
     // 绘制六边形
-    // 绘制军事坐标网格
-    drawMilitaryGrid(ctx, offsetX, offsetY) {
+    // 极淡军事网格 — 几乎不可见，仅提供最低限度的结构感
+    drawMilitaryGrid(ctx, cameraX, cameraY) {
+        const r = this._renderRadius || CONFIG.HEX_RADIUS;
         ctx.save();
-
-        // 使用极细实线和非常低的透明度，营造老旧战术纸质感
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
-        ctx.lineWidth = 0.5;
-        ctx.setLineDash([]);
-
-        // 绘制六边形网格线（并在顶点绘制小十字准星）
-        const zoomLevel = (typeof CONFIG.ZOOM !== 'undefined') ? CONFIG.ZOOM : 1;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.01)';
+        ctx.lineWidth = 0.4;
         this.tiles.forEach(tile => {
             const pos = Utils.axialToPixel(tile.q, tile.r, CONFIG.HEX_RADIUS);
-            const x = pos.x + offsetX;
-            const y = pos.y + offsetY;
-
-            // 绘制六边形细线边框（更精密）
+            const scale = this._renderScale || 1;
+            const x = pos.x * scale + cameraX;
+            const y = pos.y * scale + cameraY;
             ctx.beginPath();
             for (let i = 0; i < 6; i++) {
                 const angle = Math.PI / 3 * i;
-                const hx = x + CONFIG.HEX_RADIUS * Math.cos(angle);
-                const hy = y + CONFIG.HEX_RADIUS * Math.sin(angle);
+                const hx = x + r * Math.cos(angle);
+                const hy = y + r * Math.sin(angle);
                 if (i === 0) ctx.moveTo(hx, hy);
                 else ctx.lineTo(hx, hy);
             }
             ctx.closePath();
             ctx.stroke();
-
-            // 在顶点处绘制十字准星以增强精密感
-            this.drawCornerCross(ctx, x, y, CONFIG.HEX_RADIUS);
-
-            // 缩放允许时绘制坐标编号（军用样式，如0214）
-            if (zoomLevel > 0.8) {
-                try {
-                    ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-                    ctx.font = '8px monospace';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    const coordStr = `${String(tile.q + 10).slice(-2)}${String(tile.r + 10).slice(-2)}`;
-                    ctx.fillText(coordStr, x, y + CONFIG.HEX_RADIUS * 0.78);
-                } catch (e) {
-                    // 防御性处理：若ctx/font不可用，则跳过
-                }
-            }
         });
-
         ctx.restore();
     }
-    
-    drawHexagon(ctx, x, y, tile, isSelected) {
-        ctx.save(); // 保护整个六边形绘制过程
-        
-        const radius = CONFIG.HEX_RADIUS;
-        
-        // 创建六边形路径
+
+    // 预渲染地形到离屏 canvas（静态：地形填充+纹理，不含动态边框/城市脉冲）
+    _terrainCache = null;
+    _cacheCameraX = -1;
+    _cacheCameraY = -1;
+    _cacheScale = -1;
+
+    renderTerrainCache(dpr, cameraX, cameraY, cameraScale) {
+        this._renderScale = cameraScale;
+        this._renderRadius = CONFIG.HEX_RADIUS * cameraScale;
+        const w = CONFIG.CANVAS_WIDTH;
+        const h = CONFIG.CANVAS_HEIGHT;
+        const can = document.createElement('canvas');
+        can.width = w * dpr;
+        can.height = h * dpr;
+        const octx = can.getContext('2d');
+        octx.scale(dpr, dpr);
+        octx.fillStyle = '#1a1a1a';
+        octx.fillRect(0, 0, w, h);
+        this.drawMilitaryGrid(octx, 0, 0);
+        const sortedTiles = [...this.tiles].map(tile => {
+            const pos = Utils.axialToPixel(tile.q, tile.r, CONFIG.HEX_RADIUS);
+            return { tile, x: pos.x * cameraScale + cameraX, y: pos.y * cameraScale + cameraY };
+        }).sort((a, b) => a.y - b.y);
+        for (const { tile, x, y } of sortedTiles) {
+            this.drawHexagon(octx, x, y, tile, false, true); // cacheMode=跳过动态
+        }
+        this._terrainCache = can;
+        this._cacheCameraX = cameraX;
+        this._cacheCameraY = cameraY;
+        this._cacheScale = cameraScale;
+    }
+
+    drawHexagon(ctx, x, y, tile, isSelected, cacheMode = false) {
+        ctx.save();
+        const radius = (this._renderRadius || CONFIG.HEX_RADIUS);
+
         const createHexPath = () => {
             ctx.beginPath();
             for (let i = 0; i < 6; i++) {
                 const angle = Math.PI / 3 * i;
                 const hx = x + radius * Math.cos(angle);
                 const hy = y + radius * Math.sin(angle);
-                if (i === 0) {
-                    ctx.moveTo(hx, hy);
-                } else {
-                    ctx.lineTo(hx, hy);
-                }
+                if (i === 0) ctx.moveTo(hx, hy);
+                else ctx.lineTo(hx, hy);
             }
             ctx.closePath();
         };
-        
-        // 1. 绘制地形基础颜色（低饱和纸张质感）
-        createHexPath();
-        let baseColor = CONFIG.COLORS.LAND;
-        let darkColor = CONFIG.COLORS.LAND_DARK;
-        
-        switch (tile.terrain) {
-            case CONFIG.TERRAIN.WATER:
-                baseColor = CONFIG.COLORS.WATER;
-                darkColor = CONFIG.COLORS.WATER_DARK;
-                break;
-            case CONFIG.TERRAIN.MOUNTAIN:
-                baseColor = CONFIG.COLORS.MOUNTAIN;
-                darkColor = CONFIG.COLORS.MOUNTAIN_DARK;
-                break;
-            case CONFIG.TERRAIN.FOREST:
-                baseColor = CONFIG.COLORS.FOREST;
-                darkColor = CONFIG.COLORS.FOREST_DARK;
-                break;
+
+        // ── 伪随机（基于坐标，帧间不变） ──
+        const prng = (s) => { let h = tile.q * 374761 + tile.r * 668265 + s * 1274126; h = (h ^ (h >> 13)) * 1274126177; return (h ^ (h >> 16)) / 2147483648; };
+
+        // ── 0. 尝试加载地形贴图（软边缘溢出绘制） ──
+        const terrainSprite = TileSpriteManager.getSprite(tile);
+        if (terrainSprite) {
+            // 贴图显示尺寸 = 六边形对角径 + 两侧溢出（每侧约 14px 羽化区）
+            const spriteDisplaySize = Math.round(radius * 2.35);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(terrainSprite, x - spriteDisplaySize / 2, y - spriteDisplaySize / 2, spriteDisplaySize, spriteDisplaySize);
+            // 贴图模式下跳过程序化基色和纹理
+        } else {
+            // ── 1. 地形基础色（回退：军事地图风格） ──
+            createHexPath();
+            let base, shadow, light;
+            switch (tile.terrain) {
+                case CONFIG.TERRAIN.WATER:
+                    base = '#425A6E'; shadow = '#2F4252'; light = '#6A8A9E'; break;
+                case CONFIG.TERRAIN.MOUNTAIN:
+                    base = '#8B8275'; shadow = '#625A50'; light = '#A89D8E'; break;
+                case CONFIG.TERRAIN.FOREST:
+                    base = '#5E6E44'; shadow = '#3F4F2A'; light = '#7D8E5A'; break;
+                default:
+                    base = '#B8A87A'; shadow = '#9B8D62'; light = '#D4C69A'; break;
+            }
+
+            const lightGrad = ctx.createLinearGradient(x - radius * 0.8, y - radius * 0.8, x + radius * 0.8, y + radius * 0.8);
+            lightGrad.addColorStop(0, light);
+            lightGrad.addColorStop(0.45, base);
+            lightGrad.addColorStop(1, shadow);
+            ctx.fillStyle = lightGrad;
+            ctx.fill();
+
+            // ── 2. 地形纹理（clip 到 hex 内） ──
+            ctx.save();
+            createHexPath();
+            ctx.clip();
+
+        // 基础等高线（纸张感）
+        ctx.strokeStyle = 'rgba(0,0,0,0.04)';
+        ctx.lineWidth = 0.5;
+        for (let i = -radius; i < radius; i += 8) {
+            ctx.beginPath();
+            ctx.moveTo(x - radius, y + i);
+            ctx.quadraticCurveTo(x, y + i + 3, x + radius, y + i - 1);
+            ctx.stroke();
         }
-        
-        ctx.fillStyle = baseColor;
-        ctx.fill();
-        // 城市/基地边框将后置绘制到更下方的特定流程，避免覆盖纹理
-        
-        // 2. 添加地形纹理（世界征服者风格）
-        ctx.save();
-        createHexPath();
-        ctx.clip();
-        
+
+        // 噪点叠加（纸质颗粒感）
+        if (GameMap.noisePattern) {
+            ctx.globalAlpha = 0.08;
+            ctx.fillStyle = GameMap.noisePattern;
+            ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+            ctx.globalAlpha = 1;
+        }
+
         if (tile.terrain === CONFIG.TERRAIN.WATER) {
-            // 海洋波浪纹理
-            ctx.strokeStyle = darkColor;
-            ctx.lineWidth = 1;
-            ctx.globalAlpha = 0.25;
-            for (let i = 0; i < 2; i++) {
+            // 水域：波浪线 + 岸边暗化
+            ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+            ctx.lineWidth = 1.2;
+            for (let i = 0; i < 3; i++) {
                 ctx.beginPath();
-                ctx.moveTo(x - radius, y + i * 8 - 4);
-                ctx.quadraticCurveTo(x - radius/2, y + i * 8 - 6, x, y + i * 8 - 4);
-                ctx.quadraticCurveTo(x + radius/2, y + i * 8 - 2, x + radius, y + i * 8 - 4);
+                const wy = y + i * 9 - 9;
+                ctx.moveTo(x - 14, wy);
+                ctx.quadraticCurveTo(x - 6, wy - 3, x, wy);
+                ctx.quadraticCurveTo(x + 6, wy + 3, x + 14, wy);
                 ctx.stroke();
             }
-            ctx.globalAlpha = 1.0;
-        } else if (tile.terrain === CONFIG.TERRAIN.MOUNTAIN) {
-            // 山地纹理（多个小山峰）
-            ctx.fillStyle = darkColor;
-            ctx.globalAlpha = 0.35;
-            const peaks = [{x: -8, h: 10}, {x: 0, h: 12}, {x: 8, h: 9}];
-            peaks.forEach(peak => {
-                ctx.beginPath();
-                ctx.moveTo(x + peak.x - 6, y + 6);
-                ctx.lineTo(x + peak.x, y - peak.h + 6);
-                ctx.lineTo(x + peak.x + 6, y + 6);
-                ctx.closePath();
-                ctx.fill();
-            });
-            ctx.globalAlpha = 1.0;
-        } else if (tile.terrain === CONFIG.TERRAIN.FOREST) {
-            // 森林纹理（树木符号）
-            ctx.fillStyle = darkColor;
-            ctx.globalAlpha = 0.4;
-            // 绘制3-4棵简化树
-            const trees = [{x: -10, y: -5}, {x: 5, y: -3}, {x: -2, y: 6}, {x: 8, y: 8}];
-            trees.forEach(tree => {
-                // 树冠（三角形）
-                ctx.beginPath();
-                ctx.moveTo(x + tree.x - 3, y + tree.y);
-                ctx.lineTo(x + tree.x, y + tree.y - 5);
-                ctx.lineTo(x + tree.x + 3, y + tree.y);
-                ctx.closePath();
-                ctx.fill();
-                // 树干（小矩形）
-                ctx.fillRect(x + tree.x - 0.5, y + tree.y, 1, 2);
-            });
-            ctx.globalAlpha = 1.0;
-        } else {
-            // 平原纹理（细微的点状图案）
-            ctx.fillStyle = darkColor;
-            ctx.globalAlpha = 0.15;
-            for (let i = 0; i < 6; i++) {
-                const angle = (Math.PI * 2 / 6) * i + tile.q * 0.5;
-                const px = x + Math.cos(angle) * radius * 0.5;
-                const py = y + Math.sin(angle) * radius * 0.5;
-                ctx.fillRect(px, py, 1.5, 1.5);
+            // 岸边暗化 — 靠近陆地邻居时边缘加深
+            let nearLand = false;
+            try {
+                const neighbors = this.getNeighborTiles(tile.q, tile.r);
+                nearLand = neighbors.some(n => n.terrain !== CONFIG.TERRAIN.WATER);
+            } catch (e) {}
+            if (nearLand) {
+                const shoreGrad = ctx.createRadialGradient(x, y, radius * 0.55, x, y, radius * 1.15);
+                shoreGrad.addColorStop(0, 'rgba(0,0,0,0)');
+                shoreGrad.addColorStop(1, 'rgba(0,0,0,0.22)');
+                ctx.fillStyle = shoreGrad;
+                ctx.fillRect(x - radius - 2, y - radius - 2, radius * 2 + 4, radius * 2 + 4);
             }
-            ctx.globalAlpha = 1.0;
-        }
-        
-        ctx.restore();
-        
-        // 3. 玩家领土标识（增强渐变覆盖层）
-        if (tile.owner !== null) {
-            const ownerColors = [
-                CONFIG.COLORS.PLAYER1,
-                CONFIG.COLORS.PLAYER2,
-                CONFIG.COLORS.PLAYER3
+        } else if (tile.terrain === CONFIG.TERRAIN.MOUNTAIN) {
+            // 山地：加强山脊明暗对比
+            const peaks = [
+                { px: -5, py: 4, s: 1.2 }, { px: 4, py: 6, s: 1.6 }, { px: 0, py: -3, s: 2.0 },
+                { px: -3 + prng(10) * 6, py: -5 + prng(11) * 2, s: 1.3 }
             ];
+            peaks.forEach(p => {
+                ctx.beginPath();
+                ctx.moveTo(x + p.px, y + p.py - 8 * p.s);
+                ctx.lineTo(x + p.px + 7 * p.s, y + p.py + 4 * p.s);
+                ctx.lineTo(x + p.px - 7 * p.s, y + p.py + 4 * p.s);
+                ctx.closePath();
+                ctx.fillStyle = 'rgba(0,0,0,0.28)';
+                ctx.fill();
+                ctx.beginPath();
+                ctx.moveTo(x + p.px, y + p.py - 8 * p.s);
+                ctx.lineTo(x + p.px, y + p.py + 4 * p.s);
+                ctx.lineTo(x + p.px - 7 * p.s, y + p.py + 4 * p.s);
+                ctx.closePath();
+                ctx.fillStyle = 'rgba(255,255,255,0.12)';
+                ctx.fill();
+                ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+                ctx.lineWidth = 0.8;
+                ctx.stroke();
+            });
+            // 随机小碎石（更明显）
+            if (prng(30) < 0.5) {
+                for (let i = 0; i < 5; i++) {
+                    const rx = x + (prng(40 + i) - 0.5) * radius * 1.3;
+                    const ry = y + (prng(50 + i) - 0.5) * radius * 1.3;
+                    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+                    ctx.beginPath();
+                    ctx.arc(rx, ry, 1.0 + prng(55 + i) * 1.0, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+        } else if (tile.terrain === CONFIG.TERRAIN.FOREST) {
+            // 森林：随机位树冠（每格不同，消除重复感）
+            const treeCount = 5 + Math.floor(prng(1) * 4);
+            for (let i = 0; i < treeCount; i++) {
+                const tx = x + (prng(20 + i * 2) - 0.5) * radius * 1.5;
+                const ty = y + (prng(21 + i * 2) - 0.5) * radius * 1.3;
+                const tr = 3.5 + prng(22 + i) * 4;
+                ctx.fillStyle = 'rgba(20,35,10,0.35)';
+                ctx.beginPath();
+                ctx.arc(tx, ty, tr, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = 'rgba(0,0,0,0.22)';
+                ctx.lineWidth = 0.6;
+                ctx.stroke();
+            }
+            // 偶尔的小草丛
+            if (prng(31) < 0.3) {
+                for (let i = 0; i < 3; i++) {
+                    const gx = x + (prng(60 + i) - 0.5) * radius * 1.6;
+                    const gy = y + (prng(70 + i) - 0.5) * radius * 1.6;
+                    ctx.strokeStyle = 'rgba(50,80,30,0.3)';
+                    ctx.lineWidth = 0.7;
+                    ctx.beginPath();
+                    ctx.moveTo(gx, gy + 2);
+                    ctx.lineTo(gx, gy - 2);
+                    ctx.stroke();
+                }
+            }
+        } else {
+            // 平原：虚线十字 + 随机地表装饰
+            ctx.strokeStyle = 'rgba(0,0,0,0.06)';
+            ctx.setLineDash([2, 4]);
+            ctx.lineWidth = 0.5;
+            ctx.beginPath();
+            ctx.moveTo(x, y - radius + 5);
+            ctx.lineTo(x, y + radius - 5);
+            ctx.moveTo(x - radius + 5, y);
+            ctx.lineTo(x + radius - 5, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            // 35% 格子随机装饰（更明显）
+            if (prng(32) < 0.35) {
+                for (let i = 0; i < 4; i++) {
+                    const dx = x + (prng(80 + i) - 0.5) * radius * 1.5;
+                    const dy = y + (prng(90 + i) - 0.5) * radius * 1.5;
+                    if (prng(100 + i) < 0.5) {
+                        // 小石子
+                        ctx.fillStyle = 'rgba(0,0,0,0.18)';
+                        ctx.beginPath();
+                        ctx.arc(dx, dy, 1.2, 0, Math.PI * 2);
+                        ctx.fill();
+                    } else {
+                        // 草丛
+                        ctx.strokeStyle = 'rgba(80,95,45,0.35)';
+                        ctx.lineWidth = 0.8;
+                        ctx.beginPath();
+                        ctx.moveTo(dx, dy + 3);
+                        ctx.lineTo(dx, dy - 3);
+                        ctx.stroke();
+                    }
+                }
+            }
+        }
+
+        ctx.restore();
+
+        } // end else (程序化纹理回退)
+
+        // 缓存模式：到此为止（仅地形填充+纹理，不含领土色/边框）
+        if (cacheMode) {
+            ctx.restore();
+            return;
+        }
+
+        // ── 3. 玩家领土叠加（明显着色，保留地形质感） ──
+        if (tile.owner !== null) {
+            const ownerColors = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3];
             const ownerColor = ownerColors[tile.owner] || CONFIG.COLORS.NEUTRAL;
-            
-            // 增强径向渐变，使领土更明显
-            const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
-            gradient.addColorStop(0, ownerColor + '18'); // 中心透明度提升
-            gradient.addColorStop(0.7, ownerColor + '35'); // 中间区域增强
-            gradient.addColorStop(1, ownerColor + '45'); // 边缘更加明显
-            
+            const gradient = ctx.createRadialGradient(x, y, radius * 0.4, x, y, radius);
+            gradient.addColorStop(0, ownerColor + '18');
+            gradient.addColorStop(0.6, ownerColor + '45');
+            gradient.addColorStop(1, ownerColor + 'A0');
             createHexPath();
             ctx.fillStyle = gradient;
             ctx.fill();
         }
-        
-        // 4. 简约边框设计
-        createHexPath();
-        // 选中态：绘制战术角标 + 扫描线动画（模仿电子终端）
-        if (isSelected) {
-            ctx.strokeStyle = CONFIG.COLORS.SELECTED;
-            ctx.lineWidth = 1.8;
-            // 角标（L型）
-            for (let i = 0; i < 6; i++) {
-                if (i % 2 === 0) continue;
-                const a = Math.PI / 3 * i;
-                const px = x + radius * Math.cos(a);
-                const py = y + radius * Math.sin(a);
-                ctx.beginPath();
-                ctx.arc(px, py, 5, a - 0.5, a + 0.5);
-                ctx.stroke();
-            }
 
-            // 扫描线（在六边形内绘制水平细线，随时间滚动）
-            try {
-                ctx.save();
-                createHexPath();
-                ctx.clip();
-                ctx.globalAlpha = 0.08;
-                ctx.strokeStyle = CONFIG.COLORS.SELECTED;
-                ctx.lineWidth = 1;
-                const spacing = 4;
-                const offset = (Date.now() / 30) % spacing;
-                for (let sy = y - radius; sy <= y + radius; sy += spacing) {
-                    ctx.beginPath();
-                    ctx.moveTo(x - radius, sy + offset);
-                    ctx.lineTo(x + radius, sy + offset);
-                    ctx.stroke();
-                }
-                ctx.restore();
-            } catch (e) {}
+        // ── 4. 边框 ──
+        createHexPath();
+        if (isSelected) {
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+            ctx.strokeStyle = '#FF3333';
+            ctx.lineWidth = 3;
+            const offset = radius * 0.9;
+            ctx.beginPath();
+            ctx.moveTo(x - offset + 5, y - offset); ctx.lineTo(x - offset, y - offset); ctx.lineTo(x - offset, y - offset + 5);
+            ctx.moveTo(x + offset - 5, y - offset); ctx.lineTo(x + offset, y - offset); ctx.lineTo(x + offset, y - offset + 5);
+            ctx.moveTo(x - offset + 5, y + offset); ctx.lineTo(x - offset, y + offset); ctx.lineTo(x - offset, y + offset - 5);
+            ctx.moveTo(x + offset - 5, y + offset); ctx.lineTo(x + offset, y + offset); ctx.lineTo(x + offset, y + offset - 5);
+            ctx.stroke();
         }
 
-        // 玩家领土边框或中立细边框
         if (tile.owner !== null) {
-            const ownerColors = [
-                CONFIG.COLORS.PLAYER1,
-                CONFIG.COLORS.PLAYER2,
-                CONFIG.COLORS.PLAYER3
-            ];
-            // 使用亮化后的颜色（受 CONFIG 控制）以提升可视性
+            const ownerColors = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3];
             const rawOwnerColor = ownerColors[tile.owner] || CONFIG.COLORS.NEUTRAL;
             const territoryBrighten = (CONFIG.VISUALS && CONFIG.VISUALS.BORDER_BRIGHTEN_TERRITORY) || 0.12;
             ctx.strokeStyle = this.brightenColor ? this.brightenColor(rawOwnerColor, territoryBrighten) : rawOwnerColor;
-            ctx.lineWidth = 2.2;
+            ctx.lineWidth = 2.5;
             ctx.stroke();
         } else {
             ctx.strokeStyle = CONFIG.COLORS.GRID;
-            ctx.lineWidth = 0.5;
-            ctx.globalAlpha = 0.5;
+            ctx.lineWidth = 0.3;
+            ctx.globalAlpha = 0.15;
             ctx.stroke();
             ctx.globalAlpha = 1.0;
         }
 
-        // 城市/基地特殊标识（改为 NATO 风格图标：方框内叉）
-        if (tile.isCity) {
-            ctx.save();
-            const size = tile.isBase ? 14 : 11;
-            const half = size / 2;
-            const ownerColor = tile.owner !== null ? ( [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3][tile.owner] || CONFIG.COLORS.NEUTRAL ) : 'rgba(255,255,255,0.6)';
-
-            // 主权城市：边框更亮、更粗，并带呼吸脉冲
-            if (tile.owner !== null) {
-                try {
-                    const rawOwnerColor = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3][tile.owner] || CONFIG.COLORS.NEUTRAL;
-                    const cityBorderColor = this.brightenColor ? this.brightenColor(rawOwnerColor, 0.5) : rawOwnerColor;
-                    // 脉冲强度（受 CONFIG 控制的周期）
-                    const period = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_PULSE_PERIOD) || 500;
-                    const pulse = 0.7 + 0.45 * (Math.sin(Date.now() / period) * 0.5 + 0.5);
-
-                    // 外层光环（宽度受 CONFIG 控制）
-                    ctx.save();
-                    ctx.globalCompositeOperation = 'lighter';
-                    ctx.strokeStyle = cityBorderColor;
-                    ctx.lineWidth = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_GLOW_WIDTH) || 14;
-                    ctx.globalAlpha = Math.min(0.22 * pulse, 0.5);
-                    createHexPath();
-                    ctx.stroke();
-                    ctx.restore();
-
-                    // 主线（显著加粗，宽度可由 CONFIG 控制）
-                    ctx.save();
-                    ctx.strokeStyle = cityBorderColor;
-                    ctx.lineWidth = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_BORDER_WIDTH) || 6.0;
-                    ctx.globalAlpha = Math.min(0.7 * pulse, 1.0);
-                    createHexPath();
-                    ctx.stroke();
-                    ctx.restore();
-
-                    // 内层高光细线
-                    ctx.save();
-                    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
-                    ctx.lineWidth = 1.6;
-                    ctx.globalAlpha = 0.9 * Math.min(pulse, 1.0);
-                    createHexPath();
-                    ctx.stroke();
-                    ctx.restore();
-                } catch (e) {}
-            }
-
-            // 保留内置标识（方框内叉）以维持识别性
-            ctx.lineWidth = 1.2;
-            const territoryBrighten2 = (CONFIG.VISUALS && CONFIG.VISUALS.BORDER_BRIGHTEN_TERRITORY) || 0.12;
-            ctx.strokeStyle = this.brightenColor ? this.brightenColor(ownerColor, territoryBrighten2) : ownerColor;
-            ctx.fillStyle = 'rgba(0,0,0,0.6)';
-            ctx.beginPath();
-            ctx.rect(x - half, y - half, size, size);
-            ctx.fill();
-            ctx.stroke();
-
-            // X 标志（白色）
-            ctx.strokeStyle = 'rgba(255,255,255,0.9)';
-            ctx.lineWidth = 1.6;
-            ctx.beginPath();
-            ctx.moveTo(x - half + 3, y - half + 3);
-            ctx.lineTo(x + half - 3, y + half - 3);
-            ctx.moveTo(x + half - 3, y - half + 3);
-            ctx.lineTo(x - half + 3, y + half - 3);
-            ctx.stroke();
-
-            // 若是争夺中，绘制斜纹填充
-            if (tile.isContested) {
-                this.drawStripePattern(ctx, x, y, radius, ownerColor);
-            }
-
-            ctx.restore();
+        // 城市/基地占有特效（脉冲发光 + 争夺斜纹）
+        if (tile.isCity && tile.owner !== null) {
+            try {
+                const rawOwnerColor = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3][tile.owner] || CONFIG.COLORS.NEUTRAL;
+                const cityBorderColor = this.brightenColor ? this.brightenColor(rawOwnerColor, 0.5) : rawOwnerColor;
+                const period = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_PULSE_PERIOD) || 500;
+                const pulse = 0.7 + 0.45 * (Math.sin(Date.now() / period) * 0.5 + 0.5);
+                ctx.save(); ctx.globalCompositeOperation = 'lighter';
+                ctx.strokeStyle = cityBorderColor; ctx.lineWidth = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_GLOW_WIDTH) || 14;
+                ctx.globalAlpha = Math.min(0.22 * pulse, 0.5); createHexPath(); ctx.stroke(); ctx.restore();
+                ctx.save(); ctx.strokeStyle = cityBorderColor; ctx.lineWidth = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_BORDER_WIDTH) || 6.0;
+                ctx.globalAlpha = Math.min(0.7 * pulse, 1.0); createHexPath(); ctx.stroke(); ctx.restore();
+                ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1.6;
+                ctx.globalAlpha = 0.9 * Math.min(pulse, 1.0); createHexPath(); ctx.stroke(); ctx.restore();
+            } catch (e) {}
+        }
+        if (tile.isCity && tile.isContested) {
+            this.drawStripePattern(ctx, x, y, radius, [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2][tile.owner] || CONFIG.COLORS.NEUTRAL);
         }
         
         ctx.restore(); // 恢复Canvas状态
+    }
+
+    // 领土叠层：Z序 clip+drawImage 恢复地形（覆盖下层边框）→ 领土色 → 边框 → 城市动画
+    drawHexagonOverlay(ctx, x, y, tile, isSelected) {
+        const radius = (this._renderRadius || CONFIG.HEX_RADIUS);
+        const createHexPath = () => {
+            ctx.beginPath();
+            for (let i = 0; i < 6; i++) {
+                const angle = Math.PI / 3 * i;
+                const hx = x + radius * Math.cos(angle);
+                const hy = y + radius * Math.sin(angle);
+                if (i === 0) ctx.moveTo(hx, hy); else ctx.lineTo(hx, hy);
+            }
+            ctx.closePath();
+        };
+
+        ctx.save();
+
+        // 1. 绘制本格贴图（不 clip，软边缘溢出覆盖下层）
+        const terrainSprite = TileSpriteManager.getSprite(tile);
+        if (terrainSprite) {
+            const spriteDisplaySize = Math.round(radius * 2.35);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(terrainSprite, x - spriteDisplaySize / 2, y - spriteDisplaySize / 2, spriteDisplaySize, spriteDisplaySize);
+        }
+
+        // 2. 从缓存恢复本格程序化地形（clip 到六边形内，覆盖下层边框但保留领土色）
+        if (this._terrainCache) {
+            createHexPath();
+            ctx.save();
+            ctx.clip();
+            ctx.drawImage(this._terrainCache, 0, 0, CONFIG.CANVAS_WIDTH, CONFIG.CANVAS_HEIGHT);
+            ctx.restore();
+        }
+
+        // 3. 领土径向渐变
+        if (tile.owner !== null) {
+            const ownerColors = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3];
+            const ownerColor = ownerColors[tile.owner] || CONFIG.COLORS.NEUTRAL;
+            const gradient = ctx.createRadialGradient(x, y, radius * 0.4, x, y, radius);
+            gradient.addColorStop(0, ownerColor + '18');
+            gradient.addColorStop(0.6, ownerColor + '45');
+            gradient.addColorStop(1, ownerColor + 'A0');
+            createHexPath();
+            ctx.fillStyle = gradient;
+            ctx.fill();
+        }
+
+        // 3. 选中态高亮
+        if (isSelected) {
+            createHexPath();
+            ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 2.5; ctx.stroke();
+            ctx.strokeStyle = '#FF3333'; ctx.lineWidth = 3;
+            const offset = radius * 0.9;
+            ctx.beginPath();
+            ctx.moveTo(x - offset + 5, y - offset); ctx.lineTo(x - offset, y - offset); ctx.lineTo(x - offset, y - offset + 5);
+            ctx.moveTo(x + offset - 5, y - offset); ctx.lineTo(x + offset, y - offset); ctx.lineTo(x + offset, y - offset + 5);
+            ctx.moveTo(x - offset + 5, y + offset); ctx.lineTo(x - offset, y + offset); ctx.lineTo(x - offset, y + offset - 5);
+            ctx.moveTo(x + offset - 5, y + offset); ctx.lineTo(x + offset, y + offset); ctx.lineTo(x + offset, y + offset - 5);
+            ctx.stroke();
+        }
+
+        // 4. 边框（完整六边形，下层已由步骤1覆盖，无重叠）
+        createHexPath();
+        if (tile.owner !== null) {
+            const ownerColors = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3];
+            const rawOwnerColor = ownerColors[tile.owner] || CONFIG.COLORS.NEUTRAL;
+            const territoryBrighten = (CONFIG.VISUALS && CONFIG.VISUALS.BORDER_BRIGHTEN_TERRITORY) || 0.12;
+            ctx.strokeStyle = this.brightenColor ? this.brightenColor(rawOwnerColor, territoryBrighten) : rawOwnerColor;
+            ctx.lineWidth = 2.0;
+            ctx.stroke();
+        } else {
+            ctx.strokeStyle = CONFIG.COLORS.GRID; ctx.lineWidth = 0.3; ctx.globalAlpha = 0.15;
+            ctx.stroke(); ctx.globalAlpha = 1.0;
+        }
+
+        // 5. 城市发光脉冲
+        if (tile.isCity && tile.owner !== null) {
+            try {
+                const rawOwnerColor = [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2, CONFIG.COLORS.PLAYER3][tile.owner] || CONFIG.COLORS.NEUTRAL;
+                const cityBorderColor = this.brightenColor ? this.brightenColor(rawOwnerColor, 0.5) : rawOwnerColor;
+                const period = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_PULSE_PERIOD) || 500;
+                const pulse = 0.7 + 0.45 * (Math.sin(Date.now() / period) * 0.5 + 0.5);
+                ctx.save(); ctx.globalCompositeOperation = 'lighter';
+                ctx.strokeStyle = cityBorderColor; ctx.lineWidth = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_GLOW_WIDTH) || 14;
+                ctx.globalAlpha = Math.min(0.22 * pulse, 0.5); createHexPath(); ctx.stroke(); ctx.restore();
+                ctx.save(); ctx.strokeStyle = cityBorderColor; ctx.lineWidth = (CONFIG.VISUALS && CONFIG.VISUALS.CITY_BORDER_WIDTH) || 6.0;
+                ctx.globalAlpha = Math.min(0.7 * pulse, 1.0); createHexPath(); ctx.stroke(); ctx.restore();
+                ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1.6;
+                ctx.globalAlpha = 0.9 * Math.min(pulse, 1.0); createHexPath(); ctx.stroke(); ctx.restore();
+            } catch (e) {}
+        }
+
+        // 6. 争夺斜纹
+        if (tile.isCity && tile.isContested) {
+            this.drawStripePattern(ctx, x, y, radius, [CONFIG.COLORS.PLAYER1, CONFIG.COLORS.PLAYER2][tile.owner] || CONFIG.COLORS.NEUTRAL);
+        }
+
+        ctx.restore();
+    }
+
+    // 绘制城市间道路连线（淡棕色虚线，增强地图真实感）
+    drawCityRoads(ctx, cameraX, cameraY, cameraScale) {
+        const cities = this.tiles.filter(t => t.isCity);
+        if (cities.length < 2) return;
+        const maxDist = 7; // 最大连接距离（格数）
+        const drawn = new Set();
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(140, 120, 80, 0.22)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 5]);
+
+        for (let i = 0; i < cities.length; i++) {
+            for (let j = i + 1; j < cities.length; j++) {
+                const a = cities[i], b = cities[j];
+                const key = [a.q, a.r, b.q, b.r].sort().join(',');
+                if (drawn.has(key)) continue;
+                const dist = Math.abs(a.q - b.q) + Math.abs(a.r - b.r);
+                if (dist > maxDist) continue;
+                drawn.add(key);
+                const pa = Utils.axialToPixel(a.q, a.r, CONFIG.HEX_RADIUS);
+                const pb = Utils.axialToPixel(b.q, b.r, CONFIG.HEX_RADIUS);
+                const scale = cameraScale || 1;
+                ctx.beginPath();
+                ctx.moveTo(pa.x * scale + cameraX, pa.y * scale + cameraY);
+                // 微微弯曲（避免直线感）
+                const midX = (pa.x + pb.x) / 2 * scale + cameraX + (Math.random() - 0.5) * 8;
+                const midY = (pa.y + pb.y) / 2 * scale + cameraY + (Math.random() - 0.5) * 8;
+                ctx.quadraticCurveTo(midX, midY, pb.x * scale + cameraX, pb.y * scale + cameraY);
+                ctx.stroke();
+            }
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
     }
 
     // 辅助：在六边形顶点处绘制小十字，用于网格精密感
@@ -1562,6 +2791,240 @@ class GameMap {
         ctx.restore();
     }
 
+    // 获取城市图标配置（大小 + 设施本色）
+    getCityIconConfig(cityType, isBase) {
+        const configs = {
+            'base':       { iconSize: 48, badgeR: 22, color: '#e6be4a' },
+            'missile':    { iconSize: 42, badgeR: 20, color: '#e85545' },
+            'supply':     { iconSize: 42, badgeR: 20, color: '#5cb85c' },
+            'metropolis': { iconSize: 42, badgeR: 20, color: '#d4a76a' },
+            'industrial': { iconSize: 38, badgeR: 18, color: '#b0b7bd' },
+            'airport':    { iconSize: 38, badgeR: 18, color: '#5b9fd4' },
+            'normal':     { iconSize: 38, badgeR: 18, color: '#e0d4b8' },
+        };
+        const key = isBase ? 'base' : (cityType && configs[cityType] ? cityType : 'normal');
+        return configs[key];
+    }
+
+    // 将 hex 颜色提亮（返回 hex）
+    _lightenHex(hex, amount) {
+        const h = hex.replace('#', '');
+        const r = Math.min(255, Math.round(parseInt(h.substring(0, 2), 16) + (255 - parseInt(h.substring(0, 2), 16)) * amount));
+        const g = Math.min(255, Math.round(parseInt(h.substring(2, 4), 16) + (255 - parseInt(h.substring(2, 4), 16)) * amount));
+        const b = Math.min(255, Math.round(parseInt(h.substring(4, 6), 16) + (255 - parseInt(h.substring(4, 6), 16)) * amount));
+        return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+    }
+
+    // hex 颜色转 rgba（用于半透明叠色）
+    _hexToRgba(hex, alpha) {
+        const h = hex.replace('#', '');
+        const r = parseInt(h.substring(0, 2), 16);
+        const g = parseInt(h.substring(2, 4), 16);
+        const b = parseInt(h.substring(4, 6), 16);
+        return `rgba(${r},${g},${b},${alpha})`;
+    }
+
+    // 绘制所有者旗帜（旗杆 + 三角旗面）
+    drawOwnerFlag(ctx, iconX, iconY, badgeR, tile, ownerColors) {
+        if (tile.owner === null) return;
+        const ownerColor = ownerColors[tile.owner];
+        const flagX = iconX + badgeR * 0.65;
+        const flagY = iconY - badgeR * 0.7;
+        const s = badgeR / 12; // 相对缩放
+
+        ctx.save();
+        // 旗杆
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(flagX - 4 * s, flagY + 5 * s);
+        ctx.lineTo(flagX - 4 * s, flagY - 5 * s);
+        ctx.stroke();
+        // 旗面三角
+        ctx.fillStyle = ownerColor;
+        ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+        ctx.lineWidth = 0.6;
+        ctx.shadowBlur = 2;
+        ctx.shadowColor = 'rgba(0,0,0,0.35)';
+        ctx.shadowOffsetY = 0.5;
+        ctx.beginPath();
+        ctx.moveTo(flagX - 4 * s, flagY - 4 * s);
+        ctx.lineTo(flagX + 4 * s, flagY - 0.5 * s);
+        ctx.lineTo(flagX - 4 * s, flagY + 3 * s);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    // 绘制军事风格设施图标（纯Canvas矢量回退，无PNG依赖）
+    // color: 设施本色，用于图标主体着色
+    drawMilitaryFacilityIcon(ctx, cx, cy, cityType, isBase, size, owner, color) {
+        const s = size / 22;
+        const fillMain = color || '#e8e0d0';
+        const fillDark = 'rgba(0,0,0,0.25)';
+        // 高光（用于窗户、十字等强调元素）
+        const fillLight = this._lightenHex(fillMain, 0.3);
+
+        ctx.save();
+        // 光晕（浅色底光，代替暗色阴影——暗徽章上暗影不可见）
+        ctx.shadowBlur = 4;
+        ctx.shadowColor = 'rgba(255,255,255,0.18)';
+        ctx.shadowOffsetY = 0;
+        ctx.lineWidth = 1.0;
+        ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+        ctx.fillStyle = fillMain;
+
+        if (isBase || cityType === 'base') {
+            // ── 基地：菱形指挥所 + 内星 ──
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - 9 * s);
+            ctx.lineTo(cx + 7 * s, cy);
+            ctx.lineTo(cx, cy + 6 * s);
+            ctx.lineTo(cx - 7 * s, cy);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            // 顶部小三角（天线/塔）
+            ctx.beginPath();
+            ctx.moveTo(cx - 2 * s, cy - 9 * s);
+            ctx.lineTo(cx, cy - 12 * s);
+            ctx.lineTo(cx + 2 * s, cy - 9 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            // 星标
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = fillLight;
+            ctx.font = `bold ${11*s}px Arial`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('★', cx, cy + 0.5 * s);
+        } else if (cityType === 'industrial') {
+            // ── 工业区：厂房 + 三烟囱 + 齿轮 ──
+            const by = cy + 4 * s;
+            ctx.fillRect(cx - 10 * s, cy - 1.5 * s, 20 * s, 6.5 * s);
+            ctx.strokeRect(cx - 10 * s, cy - 1.5 * s, 20 * s, 6.5 * s);
+            for (let i = -1; i <= 1; i++) {
+                ctx.fillRect(cx + i * 5.5 * s - 1.8 * s, cy - 10 * s, 3.6 * s, 8.5 * s);
+                ctx.strokeRect(cx + i * 5.5 * s - 1.8 * s, cy - 10 * s, 3.6 * s, 8.5 * s);
+            }
+            // 齿轮
+            ctx.fillStyle = fillDark;
+            ctx.beginPath();
+            ctx.arc(cx, cy - 5 * s, 3 * s, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+            ctx.stroke();
+        } else if (cityType === 'airport') {
+            // ── 机场：跑道 + 飞机剪影 ──
+            ctx.fillStyle = fillDark;
+            ctx.fillRect(cx - 12 * s, cy + 1 * s, 24 * s, 2.5 * s);
+            ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+            ctx.setLineDash([2.5, 2.5]);
+            ctx.beginPath();
+            ctx.moveTo(cx - 10 * s, cy + 2.3 * s);
+            ctx.lineTo(cx + 10 * s, cy + 2.3 * s);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            // 飞机
+            ctx.fillStyle = fillMain;
+            ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - 7 * s);
+            ctx.lineTo(cx + 6 * s, cy - 2.5 * s);
+            ctx.lineTo(cx + 3 * s, cy - 2.5 * s);
+            ctx.lineTo(cx + 1.5 * s, cy + 0.5 * s);
+            ctx.lineTo(cx - 1.5 * s, cy + 0.5 * s);
+            ctx.lineTo(cx - 3 * s, cy - 2.5 * s);
+            ctx.lineTo(cx - 6 * s, cy - 2.5 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+        } else if (cityType === 'missile') {
+            // ── 导弹基地：圆形井 + 导弹三角 ──
+            ctx.fillStyle = fillDark;
+            ctx.beginPath();
+            ctx.ellipse(cx, cy + 5 * s, 9 * s, 3.5 * s, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = fillMain;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - 8 * s);
+            ctx.lineTo(cx + 2 * s, cy + 3 * s);
+            ctx.lineTo(cx - 2 * s, cy + 3 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            // 尾焰
+            ctx.strokeStyle = 'rgba(255,130,40,0.55)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy + 3 * s);
+            ctx.lineTo(cx, cy + 6 * s);
+            ctx.stroke();
+        } else if (cityType === 'supply') {
+            // ── 补给站：仓库三角顶 + 十字 ──
+            ctx.fillRect(cx - 8 * s, cy - 3 * s, 16 * s, 8 * s);
+            ctx.strokeRect(cx - 8 * s, cy - 3 * s, 16 * s, 8 * s);
+            ctx.beginPath();
+            ctx.moveTo(cx - 10 * s, cy - 3 * s);
+            ctx.lineTo(cx, cy - 10 * s);
+            ctx.lineTo(cx + 10 * s, cy - 3 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            // 医疗十字
+            ctx.fillStyle = fillLight;
+            ctx.shadowBlur = 0;
+            ctx.fillRect(cx - 1.8 * s, cy - 2.5 * s, 3.6 * s, 7 * s);
+            ctx.fillRect(cx - 3.5 * s, cy - 0.8 * s, 7 * s, 3.6 * s);
+        } else if (cityType === 'metropolis') {
+            // ── 大都市：三座高低错落的高楼 ──
+            const bldgs = [
+                { hx: -5.5 * s, w: 5 * s, h: 9 * s },
+                { hx: 0, w: 5.5 * s, h: 12 * s },
+                { hx: 5.5 * s, w: 4.5 * s, h: 7.5 * s },
+            ];
+            const baseY = cy + 3 * s;
+            bldgs.forEach(b => {
+                ctx.fillStyle = fillMain;
+                ctx.fillRect(b.hx - b.w / 2, baseY - b.h, b.w, b.h);
+                ctx.strokeRect(b.hx - b.w / 2, baseY - b.h, b.w, b.h);
+                // 窗户
+                ctx.fillStyle = fillDark;
+                ctx.shadowBlur = 0;
+                for (let r = 0; r < Math.floor(b.h / (4 * s)); r++) {
+                    for (let c = 0; c < Math.floor(b.w / (3.5 * s)); c++) {
+                        ctx.fillRect(
+                            b.hx - b.w * 0.3 + c * 3.5 * s,
+                            baseY - b.h + 2.5 * s + r * 4 * s,
+                            2 * s, 2 * s
+                        );
+                    }
+                }
+            });
+        } else {
+            // ── 普通城市：楼群剪影 ──
+            const bx = cx - 7 * s;
+            const by = cy - 4 * s;
+            ctx.fillRect(bx, by, 7 * s, 10 * s);
+            ctx.strokeRect(bx, by, 7 * s, 10 * s);
+            ctx.fillRect(bx + 7.5 * s, by + 4 * s, 6 * s, 7 * s);
+            ctx.strokeRect(bx + 7.5 * s, by + 4 * s, 6 * s, 7 * s);
+            ctx.fillRect(bx + 3 * s, by - 3 * s, 5 * s, 6 * s);
+            ctx.strokeRect(bx + 3 * s, by - 3 * s, 5 * s, 6 * s);
+            // 窗户
+            ctx.fillStyle = fillDark;
+            ctx.shadowBlur = 0;
+            ctx.fillRect(bx + 2 * s, by + 2 * s, 2 * s, 2 * s);
+            ctx.fillRect(bx + 2 * s, by + 5 * s, 2 * s, 2 * s);
+            ctx.fillRect(bx + 10 * s, by + 5 * s, 2 * s, 2 * s);
+            ctx.fillRect(bx + 5 * s, by - 1 * s, 2 * s, 2 * s);
+        }
+        ctx.restore();
+    }
+
     // 辅助：将颜色变亮（支持 #rrggbb 与 rgba(...)）
     brightenColor(col, amount = 0.2) {
         try {
@@ -1609,7 +3072,7 @@ class GameMap {
     
     // 绘制六边形轮廓（用于攻击范围高亮）
     drawHexagonOutline(ctx, x, y, offset = 0) {
-        const radius = CONFIG.HEX_RADIUS + offset;
+        const radius = (this._renderRadius || CONFIG.HEX_RADIUS) + offset;
         ctx.beginPath();
         for (let i = 0; i < 6; i++) {
             const angle = Math.PI / 3 * i;
@@ -1759,5 +3222,398 @@ class GameMap {
     // 辅助方法：根据单位找到其所在tile
     getTileAt(unit) {
         return this.tiles.find(t => t.units && t.units.includes(unit));
+    }
+    
+    // ==================== 海战模式地图生成 ====================
+    generateNavalMap() {
+        const cols = this.cols;
+        const rows = this.rows;
+        const cfg = CONFIG.NAVAL_BALANCE;
+        const allTiles = this.tiles;
+        const T = CONFIG.TERRAIN;
+
+        // ---------- 工具函数 ----------
+        const hexDist = (q1, r1, q2, r2) =>
+            (Math.abs(q2 - q1) + Math.abs(q2 + r2 - q1 - r1) + Math.abs(r2 - r1)) / 2;
+
+        const key = (q, r) => q + ',' + r;
+
+        // 全图初始化水域
+        const tileMap = {};
+        for (let r = 0; r < rows; r++) {
+            for (let q = 0; q < cols; q++) {
+                const tile = {
+                    q: q - Math.floor(r / 2), r: r,
+                    terrain: T.WATER, owner: null, units: [],
+                    isCity: false, isBase: false,
+                    captureProgress: 0, maxCaptureProgress: 0,
+                    capturingPlayer: null, income: 0
+                };
+                allTiles.push(tile);
+                tileMap[key(tile.q, tile.r)] = tile;
+            }
+        }
+
+        const getTile = (q, r) => tileMap[key(q, r)] || null;
+
+        // 环形生长岛屿（中心密、边缘疏，自然海岸线）
+        const growIsland = (cq, cr, radius, fillRate) => {
+            const island = [];
+            for (let dq = -radius; dq <= radius; dq++) {
+                for (let dr = -radius; dr <= radius; dr++) {
+                    const q = cq + dq, r = cr + dr;
+                    const tile = getTile(q, r);
+                    if (!tile || tile.terrain !== T.WATER) continue;
+                    const dist = hexDist(cq, cr, q, r);
+                    if (dist <= radius) {
+                        const edgeFactor = dist / Math.max(1, radius);
+                        const rate = fillRate - edgeFactor * 0.3;
+                        if (Math.random() < Math.max(0.45, rate)) {
+                            tile.terrain = T.LAND;
+                            island.push(tile);
+                        }
+                    }
+                }
+            }
+            return island;
+        };
+
+        // 沿海判定
+        const isCoastal = (tile) =>
+            Utils.getNeighbors(tile.q, tile.r).some(n => {
+                const t = getTile(n.q, n.r);
+                return t && t.terrain === T.WATER;
+            });
+
+        // 验证沿海水域是否连通外海（BFS洪水填充，至少12格 → 排除内陆湖）
+        const isOpenSea = (tile) => {
+            const waterNeighbors = Utils.getNeighbors(tile.q, tile.r)
+                .map(n => getTile(n.q, n.r))
+                .filter(t => t && t.terrain === T.WATER);
+            if (waterNeighbors.length === 0) return false;
+            // 从任一邻水格出发BFS，统计可达水域格数
+            const start = waterNeighbors[0];
+            const visited = new Set();
+            const queue = [start];
+            visited.add(key(start.q, start.r));
+            let count = 0;
+            while (queue.length > 0 && count < 12) {
+                const cur = queue.shift();
+                count++;
+                // 到达地图边界 → 肯定是外海
+                if (cur.q <= 0 || cur.q >= cols - 2 || cur.r <= 0 || cur.r >= rows - 2) {
+                    return true;
+                }
+                for (const n of Utils.getNeighbors(cur.q, cur.r)) {
+                    const nt = getTile(n.q, n.r);
+                    if (!nt || nt.terrain !== T.WATER) continue;
+                    const nk = key(nt.q, nt.r);
+                    if (!visited.has(nk)) {
+                        visited.add(nk);
+                        queue.push(nt);
+                    }
+                }
+            }
+            return count >= 12;
+        };
+
+        // —— 港口放置（优选多面环水 + 连通外海） ——
+        const placePort = (island, owner, minWaterNeighbors = 2) => {
+            let cand = island.filter(t =>
+                !t.isCity && !t.isBase && isCoastal(t) && isOpenSea(t) &&
+                (owner === null || t.owner === owner)
+            );
+            // 回退：若无连通外海的，放宽到仅要求沿海
+            if (cand.length === 0) {
+                cand = island.filter(t =>
+                    !t.isCity && !t.isBase && isCoastal(t) &&
+                    (owner === null || t.owner === owner)
+                );
+            }
+            if (cand.length === 0) return null;
+            cand.sort((a, b) => {
+                const aw = Utils.getNeighbors(a.q, a.r).filter(n => getTile(n.q, n.r) && getTile(n.q, n.r).terrain === T.WATER).length;
+                const bw = Utils.getNeighbors(b.q, b.r).filter(n => getTile(n.q, n.r) && getTile(n.q, n.r).terrain === T.WATER).length;
+                return bw - aw;
+            });
+            const p = cand[0];
+            p.isCity = true; p.cityType = 'port';
+            p.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+            if (owner !== null) p.owner = owner;
+            return p;
+        };
+
+        // —— 城市放置 ——
+        const placeCities = (island, count, types, owner) => {
+            const avail = island.filter(t => !t.isCity && !t.isBase);
+            for (let i = avail.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [avail[i], avail[j]] = [avail[j], avail[i]];
+            }
+            for (let i = 0; i < Math.min(count, avail.length); i++) {
+                const t = avail[i];
+                t.isCity = true;
+                t.cityType = types[Math.floor(Math.random() * types.length)];
+                t.owner = owner;
+                t.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+            }
+        };
+
+        // 到最近陆地的距离（用于Poisson-disc判重）
+        const distToLand = (q, r, maxR) => {
+            for (let d = 1; d <= (maxR || 12); d++) {
+                for (let dq = -d; dq <= d; dq++) {
+                    for (let dr = -d; dr <= d; dr++) {
+                        if (hexDist(0, 0, dq, dr) !== d) continue;
+                        const t = getTile(q + dq, r + dr);
+                        if (t && t.terrain !== T.WATER) return d;
+                    }
+                }
+            }
+            return Infinity;
+        };
+
+        // ============================================================
+        //  主岛：红方 NW（左上），蓝方 SE（右下）
+        // ============================================================
+        const mainRad = Utils.randomInt(cfg.MAIN_ISLAND_RADIUS[0], cfg.MAIN_ISLAND_RADIUS[1]);
+
+        // --- 红方主岛 ---
+        const redCQ = Utils.randomInt(mainRad, Math.floor(cols * 0.22));
+        const redCR = Utils.randomInt(mainRad, Math.floor(rows * 0.22));
+        const redIsland = growIsland(redCQ, redCR, mainRad, 0.88);
+
+        // 基地（最靠近中心）
+        const redBase = redIsland.reduce((best, t) => {
+            const d = hexDist(t.q, t.r, redCQ, redCR);
+            return (!best || d < best.d) ? { tile: t, d } : best;
+        }, null).tile;
+        redBase.isCity = true; redBase.isBase = true; redBase.cityType = 'base';
+        redBase.baseOwner = 0; redBase.owner = 0;
+        redBase.maxCaptureProgress = CONFIG.CAPTURE.BASE_DURABILITY;
+
+        for (const t of redIsland) { if (t.owner === null) t.owner = 0; }
+
+        placePort(redIsland, 0);
+        // 红方主岛 2-3 个港口（确保海军投放能力）
+        for (let pi = 0; pi < Utils.randomInt(1, 2); pi++) placePort(redIsland, 0);
+        const redCityN = Utils.randomInt(cfg.MAIN_ISLAND_CITIES[0], cfg.MAIN_ISLAND_CITIES[1]);
+        placeCities(redIsland, redCityN,
+            ['normal', 'normal', 'normal', 'industrial', 'airport'], 0);
+
+        // --- 蓝方主岛 ---
+        const blueCQ = Utils.randomInt(Math.floor(cols * 0.76), cols - mainRad - 1);
+        const blueCR = Utils.randomInt(Math.floor(rows * 0.76), rows - mainRad - 1);
+        const blueIsland = growIsland(blueCQ, blueCR, mainRad, 0.88);
+
+        const blueBase = blueIsland.reduce((best, t) => {
+            const d = hexDist(t.q, t.r, blueCQ, blueCR);
+            return (!best || d < best.d) ? { tile: t, d } : best;
+        }, null).tile;
+        blueBase.isCity = true; blueBase.isBase = true; blueBase.cityType = 'base';
+        blueBase.baseOwner = 1; blueBase.owner = 1;
+        blueBase.maxCaptureProgress = CONFIG.CAPTURE.BASE_DURABILITY;
+
+        for (const t of blueIsland) { if (t.owner === null) t.owner = 1; }
+
+        placePort(blueIsland, 1);
+        // 蓝方主岛 2-3 个港口
+        for (let pi = 0; pi < Utils.randomInt(1, 2); pi++) placePort(blueIsland, 1);
+        const blueCityN = Utils.randomInt(cfg.MAIN_ISLAND_CITIES[0], cfg.MAIN_ISLAND_CITIES[1]);
+        placeCities(blueIsland, blueCityN,
+            ['normal', 'normal', 'normal', 'industrial', 'airport'], 1);
+
+        // ============================================================
+        //  中型群岛：Poisson-disc 分布（最少间距 = 岛半径 + GAP）
+        // ============================================================
+        const midCount = Utils.randomInt(cfg.MID_ISLAND_COUNT[0], cfg.MID_ISLAND_COUNT[1]);
+        const midCenters = [];
+        const midIslands = [];
+
+        for (let att = 0; att < 350 && midCenters.length < midCount; att++) {
+            const cq = Utils.randomInt(2, cols - 3);
+            const cr = Utils.randomInt(2, rows - 3);
+            if (!getTile(cq, cr) || getTile(cq, cr).terrain !== T.WATER) continue;
+
+            const rad = Utils.randomInt(cfg.MID_ISLAND_RADIUS[0], cfg.MID_ISLAND_RADIUS[1]);
+            const minDist = rad + cfg.ISLAND_GAP + 1;
+
+            // 不与已有陆地过近
+            if (distToLand(cq, cr, minDist + mainRad) < minDist) continue;
+
+            // 不与已确定的中岛中心过近
+            let conflict = false;
+            for (const mc of midCenters) {
+                if (hexDist(cq, cr, mc.q, mc.r) < minDist + mc.radius) { conflict = true; break; }
+            }
+            if (conflict) continue;
+
+            const isl = growIsland(cq, cr, rad, 0.82);
+            if (isl.length < 3) {
+                for (const t of isl) t.terrain = T.WATER;
+                continue;
+            }
+
+            midCenters.push({ q: cq, r: cr, radius: rad });
+            midIslands.push(isl);
+        }
+
+        // 中型岛放城市 & 港口（每个岛必配1港，50%概率双港）
+        for (const isl of midIslands) {
+            placePort(isl, null);
+            if (Math.random() < 0.5) placePort(isl, null);
+            const n = Utils.randomInt(cfg.MID_ISLAND_CITIES[0], cfg.MID_ISLAND_CITIES[1]);
+            placeCities(isl, n, ['normal', 'normal', 'industrial', 'airport'], null);
+        }
+
+        // ============================================================
+        //  小型环礁 / 裸岩（无城市，纯地形收入）
+        // ============================================================
+        const smallCount = Utils.randomInt(cfg.SMALL_ISLAND_COUNT[0], cfg.SMALL_ISLAND_COUNT[1]);
+        let smallPlaced = 0;
+        for (let att = 0; att < 200 && smallPlaced < smallCount; att++) {
+            const sq = Utils.randomInt(2, cols - 3);
+            const sr = Utils.randomInt(2, rows - 3);
+            if (!getTile(sq, sr) || getTile(sq, sr).terrain !== T.WATER) continue;
+            if (distToLand(sq, sr, 6) < cfg.ISLAND_GAP + 1) continue;
+
+            const rad = Utils.randomInt(cfg.SMALL_ISLAND_RADIUS[0], cfg.SMALL_ISLAND_RADIUS[1]);
+            const isl = growIsland(sq, sr, rad, 0.65);
+            if (isl.length >= 2) { smallPlaced++; continue; }
+            for (const t of isl) t.terrain = T.WATER;
+        }
+
+        // ============================================================
+        //  后处理：填水洼、去孤立点、加森林、确保港口、生成收入
+        // ============================================================
+        // 填小水洼（四周 5+ 陆地 → 变陆地）
+        const neighborsOf = (tile) =>
+            Utils.getNeighbors(tile.q, tile.r).map(n => getTile(n.q, n.r)).filter(Boolean);
+
+        for (const tile of allTiles) {
+            if (tile.terrain === T.WATER && !tile.isCity && !tile.isBase) {
+                const landN = neighborsOf(tile).filter(n => n.terrain !== T.WATER).length;
+                if (landN >= 5) tile.terrain = T.LAND;
+            }
+        }
+
+        // 去孤立 1-2 格陆地碎片
+        for (const tile of allTiles) {
+            if (tile.terrain !== T.WATER || tile.isCity || tile.isBase) continue;
+            const waterN = neighborsOf(tile).filter(n => n.terrain === T.WATER).length;
+            if (waterN >= 6) tile.terrain = T.WATER;
+        }
+
+        // 随机洒森林（视觉 & 步兵战术增益）
+        const forestRate = cfg.FOREST_RATE || 0.12;
+        for (const tile of allTiles) {
+            if (tile.terrain === T.LAND && !tile.isCity && !tile.isBase && Math.random() < forestRate) {
+                tile.terrain = T.FOREST;
+            }
+        }
+
+        // 兜底：双方至少 1 个港口
+        if (!allTiles.some(t => t.cityType === 'port' && t.owner === 0)) {
+            placePort(redIsland.filter(t => t.owner === 0), 0);
+        }
+        if (!allTiles.some(t => t.cityType === 'port' && t.owner === 1)) {
+            placePort(blueIsland.filter(t => t.owner === 1), 1);
+        }
+
+        // 生成地块收入
+        this.generateTileIncome();
+
+        // ============================================================
+        //  海军经济平衡：以双方基地为锚点，平衡双方半场收入潜力
+        // ============================================================
+        const navalBalanceThreshold = (cfg.BALANCE_THRESHOLD !== undefined) ? cfg.BALANCE_THRESHOLD : 250;
+        let redIncomePotential = 0;
+        let blueIncomePotential = 0;
+
+        for (const tile of allTiles) {
+            if (tile.terrain === T.WATER) continue;
+            const dRed = hexDist(tile.q, tile.r, redBase.q, redBase.r);
+            const dBlue = hexDist(tile.q, tile.r, blueBase.q, blueBase.r);
+            const isRedSide = dRed <= dBlue;
+            if (dRed === dBlue) continue; // 等距地块忽略（争夺区）
+
+            let tileIncome = 0;
+            if (tile.isCity) {
+                if (tile.cityType === 'port') tileIncome = 150;
+                else if (tile.isBase) tileIncome = 260;
+                else tileIncome = (CONFIG.CITY_CONFIG[tile.cityType] && CONFIG.CITY_CONFIG[tile.cityType].income) || 200;
+            } else {
+                tileIncome = tile.income || 0;
+            }
+
+            if (isRedSide) redIncomePotential += tileIncome;
+            else blueIncomePotential += tileIncome;
+        }
+
+        const incomeGap = Math.abs(redIncomePotential - blueIncomePotential);
+        console.log(`[海战平衡] 红方潜力: ${redIncomePotential}金 | 蓝方潜力: ${blueIncomePotential}金 | 差值: ${incomeGap}`);
+
+        if (incomeGap > navalBalanceThreshold) {
+            const weakerOwner = redIncomePotential < blueIncomePotential ? 0 : 1;
+            const weakIsland = weakerOwner === 0 ? redIsland.filter(t => t.owner === 0 || t.owner === null) : blueIsland.filter(t => t.owner === 1 || t.owner === null);
+            const weakName = weakerOwner === 0 ? '红方' : '蓝方';
+            // 每250金差值补1座城市（优先港口，后续普通城市）
+            const citiesToAdd = Math.max(1, Math.min(4, Math.floor(incomeGap / 250)));
+
+            console.log(`[海战平衡] ${weakName}经济落后${incomeGap}金，补充${citiesToAdd}座城市`);
+            for (let i = 0; i < citiesToAdd; i++) {
+                // 第一个补港口（海军核心即可招船），后续补高收入普通城市
+                if (i === 0 && placePort(weakIsland, weakerOwner)) {
+                    console.log(`[海战平衡]   +港口 (收入+150)`);
+                } else {
+                    const avail = weakIsland.filter(t => !t.isCity && !t.isBase && t.terrain !== T.WATER);
+                    if (avail.length > 0) {
+                        const t = avail[Math.floor(Math.random() * avail.length)];
+                        t.isCity = true;
+                        t.cityType = 'normal';
+                        t.owner = weakerOwner;
+                        t.maxCaptureProgress = CONFIG.CAPTURE.CITY_DURABILITY;
+                        console.log(`[海战平衡]   +普通城市 (收入+200)`);
+                    }
+                }
+            }
+        }
+
+        const landTotal = allTiles.filter(t => t.terrain !== T.WATER).length;
+        const cityTotal = allTiles.filter(t => t.isCity).length;
+        const portTotal = allTiles.filter(t => t.cityType === 'port').length;
+        const forestTotal = allTiles.filter(t => t.terrain === T.FOREST).length;
+        console.log(
+            `[海战地图] ${cols}×${rows} | 主岛2(半径${mainRad}) | 群岛${midIslands.length}个 | 环礁${smallPlaced}个 | ` +
+            `陆地${landTotal}格(${(landTotal / allTiles.length * 100).toFixed(0)}%) | ` +
+            `城市${cityTotal}(港${portTotal}) | 森林${forestTotal}`
+        );
+    }
+    
+    _bfsTerritory(start, owner, maxDist) {
+        const visited = new Set();
+        const queue = [{ q: start.q, r: start.r, dist: 0 }];
+        visited.add(`${start.q},${start.r}`);
+        
+        while (queue.length > 0) {
+            const { q, r, dist } = queue.shift();
+            if (dist > maxDist) continue;
+            
+            const tile = this.tiles.find(t => t.q === q && t.r === r);
+            if (tile && tile.terrain !== CONFIG.TERRAIN.WATER && !tile.owner) {
+                tile.owner = owner;
+            }
+            
+            const dirs = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
+            for (const [dq, dr] of dirs) {
+                const nq = q + dq;
+                const nr = r + dr;
+                const key = `${nq},${nr}`;
+                if (!visited.has(key)) {
+                    visited.add(key);
+                    queue.push({ q: nq, r: nr, dist: dist + 1 });
+                }
+            }
+        }
     }
 }
